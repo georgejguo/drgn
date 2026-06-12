@@ -45,7 +45,7 @@ of this support is:
       -
       -
     * - LoongArch64
-      -
+      - ✓
       -
       -
 
