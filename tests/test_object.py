@@ -15,6 +15,7 @@ from drgn import (
     Qualifiers,
     TypeMember,
     cast,
+    container_of,
     reinterpret,
     sizeof,
 )
@@ -170,6 +171,22 @@ class TestInit(MockProgramTestCase):
             Object,
             self.prog,
             self.prog.float_type("BIGGEST", 32 + 1),
+        )
+
+    def test_pointer_size(self):
+        self.assertRaisesRegex(
+            ValueError,
+            "unsupported pointer bit size",
+            Object,
+            self.prog,
+            self.prog.pointer_type(self.prog.int_type("int", 4, True), size=0),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "unsupported pointer bit size",
+            Object,
+            self.prog,
+            self.prog.pointer_type(self.prog.int_type("int", 4, True), size=1024**3),
         )
 
 
@@ -346,6 +363,17 @@ class TestReference(MockProgramTestCase):
                 value=1000,
             ),
         )
+
+    def test_big_pointer(self):
+        value = 0x0123456789ABCDEFFEDCBA9876543210
+        self.add_memory_segment(value.to_bytes(16, "little"), virt_addr=0xFFFF0000)
+        obj = Object(
+            self.prog,
+            self.prog.pointer_type(self.prog.void_type(), size=16),
+            address=0xFFFF0000,
+        )
+        self.assertEqual(obj.value_(), value)
+        self.assertEqual(repr(obj), "Object(prog, 'void *', address=0xffff0000)")
 
     def test_int_bits(self):
         buffer = bytearray(17)
@@ -583,6 +611,24 @@ class TestReference(MockProgramTestCase):
         self.assertRaisesRegex(
             TypeError, "cannot read object with incomplete array type", obj.read_
         )
+
+    def test_compound_flexible_array_member(self):
+        self.add_memory_segment((1).to_bytes(4, "little"), virt_addr=0xFFFF0000)
+        type_ = self.prog.struct_type(
+            "foo",
+            4,
+            (
+                TypeMember(self.prog.int_type("int", 4, True), "n", 0),
+                TypeMember(
+                    self.prog.array_type(self.prog.int_type("int", 4, True)),
+                    "a",
+                    32,
+                ),
+            ),
+        )
+        obj = Object(self.prog, type_, address=0xFFFF0000)
+        self.assertIdentical(obj.read_(), Object(self.prog, type_, {"n": 1}))
+        self.assertEqual(obj.value_(), {"n": 1})
 
     def test_non_scalar_bit_offset(self):
         obj = Object(
@@ -862,6 +908,16 @@ class TestValue(MockProgramTestCase):
 
         self._test_big_int_operators(type)
 
+    def test_big_pointer(self):
+        value = 0x0123456789ABCDEFFEDCBA9876543210
+        obj = Object(
+            self.prog, self.prog.pointer_type(self.prog.void_type(), size=16), value
+        )
+        self.assertEqual(obj.value_(), value)
+        self.assertEqual(
+            repr(obj), "Object(prog, 'void *', value=0x123456789abcdeffedcba9876543210)"
+        )
+
     def test_int_bits(self):
         for (
             signed,
@@ -1101,6 +1157,21 @@ class TestValue(MockProgramTestCase):
                     self.assertEqual(obj.a.value_(), 1234.0)
                     self.assertEqual(obj.b.value_(), -3.125)
 
+    def test_compound_float_unsupported_size(self):
+        for size in (10, 16):
+            with self.subTest(size=size):
+                self.assertRaises(
+                    NotImplementedError,
+                    Object,
+                    self.prog,
+                    self.prog.struct_type(
+                        None,
+                        size,
+                        (TypeMember(self.prog.float_type("BIGF", size), "f"),),
+                    ),
+                    value={"f": 1.0},
+                )
+
     def test_compound_bit_fields(self):
         a = 0xF8935CF44C45202748DE66B49BA0CBAC
         b = -0xC256D5AAFFDC3179A6AC84E7154A215D
@@ -1151,6 +1222,36 @@ class TestValue(MockProgramTestCase):
                         )
                         self.assertEqual(obj.a.value_(), truncate(a, bit_size))
                         self.assertEqual(obj.b.value_(), truncate(b, 128 - bit_size))
+
+    def test_compound_incomplete_member(self):
+        self.assertRaisesRegex(
+            TypeError,
+            "cannot create member with void type",
+            Object,
+            self.prog,
+            self.prog.struct_type("foo", 8, (TypeMember(self.prog.void_type(), "m"),)),
+            value={"m": 0},
+        )
+
+    def test_compound_flexible_array_member(self):
+        obj = Object(
+            self.prog,
+            self.prog.struct_type(
+                "foo",
+                4,
+                (
+                    TypeMember(self.prog.int_type("int", 4, True), "n", 0),
+                    TypeMember(
+                        self.prog.array_type(self.prog.int_type("int", 4, True)),
+                        "a",
+                        32,
+                    ),
+                ),
+            ),
+            value={"n": 1},
+        )
+        self.assertEqual(obj.value_(), {"n": 1})
+        self.assertEqual(repr(obj), "Object(prog, 'struct foo', value={'n': 1})")
 
     def test_pointer(self):
         obj = Object(self.prog, "int *", value=0xFFFF0000)
@@ -1244,6 +1345,17 @@ class TestValue(MockProgramTestCase):
                 type,
                 (0).to_bytes(size, "little"),
             )
+
+    def test_member_cycle(self):
+        type = self.prog.struct_type("foo", 8, (TypeMember(lambda: type, "a"),))
+        obj = Object.from_bytes_(self.prog, type, bytes(8))
+        self.assertRaises(RecursionError, obj.value_)
+
+    def test_cyclic_value(self):
+        type = self.prog.struct_type("foo", 8, (TypeMember(lambda: type, "a"),))
+        value = {}
+        value["a"] = value
+        self.assertRaises(RecursionError, Object, self.prog, type, value)
 
 
 class TestAbsent(MockProgramTestCase):
@@ -1800,6 +1912,28 @@ class TestGenericOperators(MockProgramTestCase):
         obj = arr.read_()
         self.assertRaisesRegex(OutOfBoundsError, "out of bounds", obj.__getitem__, -1)
 
+    def test_big_pointer(self):
+        big_pointer_type = self.prog.pointer_type(
+            self.prog.int_type("int", 4, True), size=16
+        )
+        obj = Object(
+            self.prog,
+            big_pointer_type,
+            0x0123456789ABCDEFFEDCBA9876543210,
+        )
+        with self.assertRaises(OverflowError):
+            obj[0]
+        with self.assertRaises(OverflowError):
+            obj.string_()
+        with self.assertRaises(OverflowError):
+            container_of(
+                obj,
+                self.prog.struct_type(
+                    "foo", 16, (TypeMember(big_pointer_type, "ptr"),)
+                ),
+                "ptr",
+            )
+
     def test_slice(self):
         arr = Object(self.prog, "int [4]", address=0xFFFF0000)
         incomplete_arr = Object(self.prog, "int []", address=0xFFFF0000)
@@ -1914,6 +2048,15 @@ class TestGenericOperators(MockProgramTestCase):
             )
 
         self.assertIdentical(arr.read_()[:-2], Object(self.prog, "int [0]", []))
+
+    def test_big_pointer_slice(self):
+        obj = Object(
+            self.prog,
+            self.prog.pointer_type(self.prog.int_type("int", 4, True), size=16),
+            0x0123456789ABCDEFFEDCBA9876543210,
+        )
+        with self.assertRaises(OverflowError):
+            obj[0:2]
 
     def test_cast_primitive_value(self):
         obj = Object(self.prog, "long", value=2**32 + 1)
@@ -2279,6 +2422,37 @@ class TestGenericOperators(MockProgramTestCase):
                 address=0xFFFF8004,
                 bit_field_size=5,
             ),
+        )
+
+    def test_incomplete_member(self):
+        self.add_memory_segment((99).to_bytes(4, "little"), virt_addr=0xFFFF0000)
+        obj = Object(
+            self.prog,
+            self.prog.struct_type(
+                "foo",
+                4,
+                (
+                    TypeMember(self.prog.int_type("int", 4, True), "n", 0),
+                    TypeMember(
+                        self.prog.array_type(self.prog.int_type("int", 4, True)),
+                        "a",
+                        32,
+                    ),
+                ),
+            ),
+            address=0xFFFF0000,
+        )
+        self.assertIdentical(
+            obj.a,
+            Object(
+                self.prog,
+                self.prog.array_type(self.prog.int_type("int", 4, True)),
+                address=0xFFFF0004,
+            ),
+        )
+        self.assertIdentical(
+            obj.read_().a,
+            Object(self.prog, self.prog.array_type(self.prog.int_type("int", 4, True))),
         )
 
     def test_member_out_of_bounds(self):

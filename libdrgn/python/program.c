@@ -1,10 +1,11 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include "drgnpy.h"
+
 #include <stdarg.h>
 #include <unistd.h>
 
-#include "drgnpy.h"
 #include "../bitops.h"
 #include "../debug_info.h"
 #include "../error.h"
@@ -133,12 +134,12 @@ static int get_logging_status(int *log_level_ret, bool *enable_progress_bar_ret)
 		if (!ret)
 			break;
 
-		Py_XDECREF(logger_to_decref);
-		logger_to_decref = PyObject_GetAttrString(current_logger,
-							  "parent");
-		if (!logger_to_decref)
+		PyObject *parent =
+			PyObject_GetAttrString(current_logger, "parent");
+		if (!parent)
 			return -1;
-		current_logger = logger_to_decref;
+		Py_XSETREF(logger_to_decref, parent);
+		current_logger = parent;
 	} while (current_logger != Py_None);
 
 	*enable_progress_bar_ret = false;
@@ -214,8 +215,10 @@ static int Program_init_logging(Program *prog)
 		return -1;
 
 	PyObject *obj = (PyObject *)prog;
-	if (pyobjectp_set_insert(&programs, &obj, NULL) < 0)
+	if (pyobjectp_set_insert(&programs, &obj, NULL) < 0) {
+		PyErr_NoMemory();
 		return -1;
+	}
 	drgn_program_set_log_callback(&prog->prog, drgnpy_log_fn, NULL);
 	drgn_program_set_log_level(&prog->prog, cached_log_level);
 	drgn_program_set_progress_file(&prog->prog,
@@ -670,7 +673,7 @@ py_symbol_find_fn(const char *name, uint64_t addr,
 
 	_cleanup_pydecref_ PyObject *address_obj = NULL;
 	if (flags & DRGN_FIND_SYMBOL_ADDR) {
-		address_obj = PyLong_FromUnsignedLong(addr);
+		address_obj = PyLong_FromUInt64(addr);
 		if (!address_obj)
 			return drgn_error_from_python();
 	} else {
@@ -703,12 +706,10 @@ py_symbol_find_fn(const char *name, uint64_t addr,
 		if (!PyObject_TypeCheck(item, &Symbol_type))
 			return drgn_error_create(DRGN_ERROR_TYPE,
 						 "symbol finder results must be of type Symbol");
-		_cleanup_free_ struct drgn_symbol *sym = malloc(sizeof(*sym));
+		_cleanup_symbol_ struct drgn_symbol *sym =
+			drgn_symbol_dup(((Symbol *)item)->sym);
 		if (!sym)
 			return &drgn_enomem;
-		struct drgn_error *err = drgn_symbol_copy(sym, ((Symbol *)item)->sym);
-		if (err)
-			return err;
 
 		if (!drgn_symbol_result_builder_add(builder, sym))
 			return &drgn_enomem;
@@ -832,7 +833,7 @@ static PyObject *Program_set_enabled_##which##_finders(Program *self,		\
 	_cleanup_free_ const char **names =					\
 		malloc_array(count, sizeof(names[0]));				\
 	if (!names)								\
-		return NULL;							\
+		return PyErr_NoMemory();					\
 	for (size_t i = 0; i < count; i++) {					\
 		names[i] = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(names_seq, i));\
 		if (!names[i])							\
@@ -1327,11 +1328,10 @@ static PyObject *Program_module(Program *self, PyObject *arg)
 			return NULL;
 		module = drgn_module_find_by_name(&self->prog, name);
 	} else {
-		struct index_arg address = {};
-		if (!index_converter(arg, &address))
+		uint64_t address;
+		if (PyLong_AsUInt64(arg, &address))
 			return NULL;
-		module = drgn_module_find_by_address(&self->prog,
-						     address.uvalue);
+		module = drgn_module_find_by_address(&self->prog, address);
 	}
 	return Module_wrap_find(module);
 }
@@ -1949,11 +1949,10 @@ static PyObject *Program_stack_trace(Program *self, PyObject *args,
 		err = drgn_object_stack_trace(&((DrgnObject *)thread)->obj,
 					      &trace);
 	} else {
-		struct index_arg tid = {};
-
-		if (!index_converter(thread, &tid))
+		uint32_t tid;
+		if (PyLong_AsUInt32(thread, &tid))
 			return NULL;
-		err = drgn_program_stack_trace(&self->prog, tid.uvalue, &trace);
+		err = drgn_program_stack_trace(&self->prog, tid, &trace);
 	}
 	if (err)
 		return set_drgn_error(err);
@@ -1981,14 +1980,20 @@ static PyObject *Program_stack_trace_from_pcs(Program *self, PyObject *args,
 	if (!pypcseq)
 		return NULL;
 
-	size_t size = PySequence_Fast_GET_SIZE(pypcseq);
+	Py_ssize_t size = PySequence_Fast_GET_SIZE(pypcseq);
 	_cleanup_free_ uint64_t *pcs = malloc_array(size, sizeof(uint64_t));
-	for (uint64_t i = 0; i != size; ++i) {
-		struct index_arg pc = {};
-
-		if (!index_converter(PySequence_Fast_GET_ITEM(pypcseq, i), &pc))
+	if (!pcs && size > 0)
+		return PyErr_NoMemory();
+	for (Py_ssize_t i = 0; i < size; i++) {
+		// PyLong_AsUInt64() calls __index__(), which could
+		// theoretically modify the list.
+		if (i >= PySequence_Fast_GET_SIZE(pypcseq)) {
+			size = i;
+			break;
+		}
+		if (PyLong_AsUInt64(PySequence_Fast_GET_ITEM(pypcseq, i),
+				    &pcs[i]))
 			return NULL;
-		pcs[i] = pc.uvalue;
 	}
 
 	err = drgn_program_stack_trace_from_pcs(&self->prog, pcs, size, &trace);
@@ -2012,11 +2017,10 @@ static PyObject *Program_source_location(Program *self, PyObject *arg)
 			return NULL;
 		err = drgn_program_addr2line(&self->prog, address_str, &locs);
 	} else {
-		struct index_arg address = {};
-		if (!index_converter(arg, &address))
+		uint64_t address;
+		if (PyLong_AsUInt64(arg, &address))
 			return NULL;
-		err = drgn_program_source_location(&self->prog, address.uvalue,
-						   &locs);
+		err = drgn_program_source_location(&self->prog, address, &locs);
 	}
 	if (err)
 		return set_drgn_error(err);
@@ -2047,11 +2051,10 @@ static PyObject *Program_symbols(Program *self, PyObject *args)
 		err = drgn_program_find_symbols_by_name(&self->prog, name,
 							&symbols, &count);
 	} else {
-		struct index_arg address = {};
-		if (!index_converter(arg, &address))
+		uint64_t address;
+		if (PyLong_AsUInt64(arg, &address))
 			return NULL;
-		err = drgn_program_find_symbols_by_address(&self->prog,
-							   address.uvalue,
+		err = drgn_program_find_symbols_by_address(&self->prog, address,
 							   &symbols, &count);
 	}
 	if (err)
@@ -2074,12 +2077,11 @@ static PyObject *Program_symbol(Program *self, PyObject *arg)
 			return NULL;
 		err = drgn_program_find_symbol_by_name(&self->prog, name, &sym);
 	} else {
-		struct index_arg address = {};
-
-		if (!index_converter(arg, &address))
+		uint64_t address;
+		if (PyLong_AsUInt64(arg, &address))
 			return NULL;
-		err = drgn_program_find_symbol_by_address(&self->prog,
-							  address.uvalue, &sym);
+		err = drgn_program_find_symbol_by_address(&self->prog, address,
+							  &sym);
 	}
 	if (err)
 		return set_drgn_error(err);
@@ -2194,10 +2196,8 @@ static int Program_contains(Program *self, PyObject *key)
 {
 	struct drgn_error *err;
 
-	if (!PyUnicode_Check(key)) {
-		PyErr_SetObject(PyExc_KeyError, key);
+	if (!PyUnicode_Check(key))
 		return 0;
-	}
 
 	const char *name = PyUnicode_AsUTF8(key);
 	if (!name)
@@ -2215,6 +2215,14 @@ static int Program_contains(Program *self, PyObject *key)
 		}
 	}
 	return 1;
+}
+
+static PyObject *Program_contains_method(Program *self, PyObject *key)
+{
+	int r = Program_contains(self, key);
+	if (r < 0)
+		return NULL;
+	Py_RETURN_BOOL(r);
 }
 
 static PyObject *Program_get_flags(Program *self, void *arg)
@@ -2330,8 +2338,8 @@ static PyMethodDef Program_methods[] = {
 	 drgn_Program_find_standard_debug_info_DOC},
 	{"__getitem__", (PyCFunction)Program_subscript, METH_O | METH_COEXIST,
 	 drgn_Program___getitem___DOC},
-	{"__contains__", (PyCFunction)Program_contains, METH_O | METH_COEXIST,
-	 drgn_Program___contains___DOC},
+	{"__contains__", (PyCFunction)Program_contains_method,
+	 METH_O | METH_COEXIST, drgn_Program___contains___DOC},
 	{"read", (PyCFunction)Program_read, METH_VARARGS | METH_KEYWORDS,
 	 drgn_Program_read_DOC},
 	{"read_c_string", (PyCFunction)Program_read_c_string,

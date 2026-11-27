@@ -73,6 +73,11 @@ except ImportError:
 class LinuxKernelTestCase(TestCase):
     prog = None
     skip_reason = None
+    loaded_modules = set()
+
+    def require_module(self, module):
+        if module not in LinuxKernelTestCase.loaded_modules:
+            self.skipTest(f"module {module} is not available")
 
     @staticmethod
     def _load_debug_info(prog):
@@ -119,9 +124,10 @@ class LinuxKernelTestCase(TestCase):
                     )
                 else:
                     # Load modules that are used by test cases.
-                    subprocess.check_call(
-                        ["modprobe", "-a", "btrfs", "configs", "loop"]
-                    )
+                    for module in ["btrfs", "configs", "loop"]:
+                        result = subprocess.run(["modprobe", module])
+                        if result.returncode == 0:
+                            LinuxKernelTestCase.loaded_modules.add(module)
                     try:
                         cls._load_debug_info(prog)
                         LinuxKernelTestCase.prog = prog
@@ -490,6 +496,15 @@ def iter_maps(pid="self"):
 
 def mlock(addr, len):
     _check_ctypes_syscall(_mlock(addr, len))
+
+
+_mprotect = _c.mprotect
+_mprotect.restype = ctypes.c_int
+_mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+
+
+def mprotect(addr, len, prot):
+    _check_ctypes_syscall(_mprotect(addr, len, prot))
 
 
 _prctl = _c.prctl

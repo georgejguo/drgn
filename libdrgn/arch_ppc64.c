@@ -160,7 +160,7 @@ get_initial_registers_from_struct_ppc64(struct drgn_program *prog,
 						  (uint64_t *)buf + 14);
 
 	uint64_t ccr;
-	memcpy(&ccr, (uint64_t *)regs + 38, sizeof(ccr));
+	memcpy(&ccr, (uint64_t *)buf + 38, sizeof(ccr));
 	uint64_t cr[8];
 	if (bswap) {
 		for (int i = 0; i < 8; i += 2) {
@@ -294,7 +294,6 @@ struct pt_level {
 };
 
 struct pgtable_iterator_ppc64 {
-	struct pgtable_iterator it;
 	const struct pt_level *pt_levels;
 };
 
@@ -313,34 +312,71 @@ static const struct pt_level pt_levels_radix_64k[] = {
 };
 
 static inline uint64_t
-get_page_mask(struct pgtable_iterator_ppc64 *it, int level)
+get_page_mask(struct pgtable_iterator_ppc64 *it_arch, int level)
 {
 	return (((UINT64_C(1) << 53) - 1)
-		& ~((UINT64_C(1) << it->pt_levels[level].shift) - 1));
+		& ~((UINT64_C(1) << it_arch->pt_levels[level].shift) - 1));
 }
 
 static uint16_t
-get_index(struct pgtable_iterator_ppc64 *it, uint64_t va, uint16_t level)
+get_index(struct pgtable_iterator_ppc64 *it_arch, uint64_t va, uint16_t level)
 {
-	uint64_t mask = it->pt_levels[level - 1].entries - 1;
-	return (va >> it->pt_levels[level - 1].shift) & mask;
+	uint64_t mask = it_arch->pt_levels[level - 1].entries - 1;
+	return (va >> it_arch->pt_levels[level - 1].shift) & mask;
 }
 
 static struct drgn_error *
-linux_kernel_pgtable_iterator_create_ppc64(struct drgn_program * prog,
-					   struct pgtable_iterator **ret)
+fail_if_not_radix_enabled(struct drgn_program *prog)
+{
+	// Note that this is a shortcut that allows working with physical
+	// memory only programs with VMCOREINFO. This was added in
+	// linux kernel commit 36e826b568e4 ("powerpc/vmcore: Add MMU
+	// information to vmcoreinfo"), in Linux 6.7.
+	if (prog->vmcoreinfo.have_ppc64_radix_mmu) {
+		if (prog->vmcoreinfo.ppc64_radix_mmu)
+			return NULL;
+		else
+			return drgn_error_create(DRGN_ERROR_NOT_IMPLEMENTED,
+						 "virtual address translation is only supported for Radix MMU");
+	}
+
+	struct drgn_error *err;
+	DRGN_OBJECT(tmp, prog);
+	// Identify the MMU type.
+	err = drgn_program_find_object(prog, "cur_cpu_spec", NULL,
+				       DRGN_FIND_OBJECT_ANY, &tmp);
+	if (err)
+		return err;
+	err = drgn_object_member_dereference(&tmp, &tmp, "mmu_features");
+	if (err)
+		return err;
+	uint64_t mmu_features;
+	err = drgn_object_read_unsigned(&tmp, &mmu_features);
+	if (err)
+		return err;
+	if (!(mmu_features & 0x40)) {
+		return drgn_error_create(DRGN_ERROR_NOT_IMPLEMENTED,
+					 "virtual address translation is only supported for Radix MMU");
+	}
+	return NULL;
+}
+
+static struct drgn_error *
+linux_kernel_pgtable_iterator_arch_create_ppc64(struct drgn_program * prog,
+						void **ret)
 {
 	struct drgn_error *err = NULL;
 	const uint64_t page_shift = prog->vmcoreinfo.page_shift;
 
-	_cleanup_free_ struct pgtable_iterator_ppc64 *it = malloc(sizeof(*it));
-	if (!it)
+	_cleanup_free_ struct pgtable_iterator_ppc64 *it_arch =
+		malloc(sizeof(*it_arch));
+	if (!it_arch)
 		return &drgn_enomem;
 
 	if (page_shift == 16)
-		it->pt_levels = pt_levels_radix_64k;
+		it_arch->pt_levels = pt_levels_radix_64k;
 	else if (page_shift == 12)
-		it->pt_levels = pt_levels_radix_4k;
+		it_arch->pt_levels = pt_levels_radix_4k;
 	else
 		return drgn_error_create(DRGN_ERROR_BAD_DATA, "unknown page size");
 
@@ -356,34 +392,12 @@ linux_kernel_pgtable_iterator_create_ppc64(struct drgn_program * prog,
 	if (!drgn_error_catch(&err, DRGN_ERROR_LOOKUP))
 		return err;
 
-	// Identify the MMU type.
-	err = drgn_program_find_object(prog, "cur_cpu_spec", NULL,
-				       DRGN_FIND_OBJECT_ANY, &tmp);
+	err = fail_if_not_radix_enabled(prog);
 	if (err)
 		return err;
-	err = drgn_object_member_dereference(&tmp, &tmp, "mmu_features");
-	if (err)
-		return err;
-	uint64_t mmu_features;
-	err = drgn_object_read_unsigned(&tmp, &mmu_features);
 
-	if (err)
-		return err;
-	if (!(mmu_features & 0x40)) {
-		return drgn_error_create(DRGN_ERROR_NOT_IMPLEMENTED,
-					 "virtual address translation is only supported for Radix MMU");
-	}
-
-	*ret = &no_cleanup_ptr(it)->it;
+	*ret = no_cleanup_ptr(it_arch);
 	return NULL;
-}
-
-static void
-linux_kernel_pgtable_iterator_destroy_ppc64(struct pgtable_iterator *_it)
-{
-	struct pgtable_iterator_ppc64 *it =
-		container_of(_it, struct pgtable_iterator_ppc64, it);
-	free(it);
 }
 
 static void
@@ -395,7 +409,7 @@ linux_kernel_pgtable_iterator_init_ppc64(struct drgn_program *prog,
 
 static struct drgn_error *
 linux_kernel_pgtable_iterator_next_ppc64(struct drgn_program *prog,
-					 struct pgtable_iterator *_it,
+					 struct pgtable_iterator *it,
 					 uint64_t *virt_addr_ret,
 					 uint64_t *phys_addr_ret)
 {
@@ -406,37 +420,38 @@ linux_kernel_pgtable_iterator_next_ppc64(struct drgn_program *prog,
 	static const uint64_t PAGE_PRESENT = UINT64_C(1) << 63;
 	static const uint64_t PAGE_PTE = UINT64_C(1) << 62;
 	static const uint64_t PT_MASK = UINT64_C(0xc0000000000000ff);
+	static const uint64_t KERNELBASE = UINT64_C(0xc000000000000000);
 	static const uint16_t levels = 4;
 	struct drgn_error *err;
-	struct pgtable_iterator_ppc64 *it =
-		container_of(_it, struct pgtable_iterator_ppc64, it);
-	uint64_t virt_addr = it->it.virt_addr;
+	struct pgtable_iterator_ppc64 *it_arch = it->arch;
+	uint64_t virt_addr = it->virt_addr;
 
+	uint64_t table = it->pgtable;
+	bool table_physical = false;
+	if (table == prog->vmcoreinfo.swapper_pg_dir) {
+		table -= KERNELBASE;
+		table_physical = true;
+	}
 	uint64_t entry;
 	for (uint16_t level = levels;; level--) {
-		uint64_t table;
-		bool table_physical;
-		if (level == levels) {
-			table = it->it.pgtable;
-			table_physical = false;
-		} else {
+		if (level != levels) {
 			// PAGE_PTE bit represents huge page.
 			if (!(entry & PAGE_PRESENT) || (entry & PAGE_PTE) || level == 0) {
-				uint64_t mask = (UINT64_C(1) << it->pt_levels[level].shift) - 1;
+				uint64_t mask = (UINT64_C(1) << it_arch->pt_levels[level].shift) - 1;
 				*virt_addr_ret = virt_addr & ~mask;
 				if (entry & PAGE_PRESENT)
-					*phys_addr_ret = entry & get_page_mask(it, level);
+					*phys_addr_ret = entry & get_page_mask(it_arch, level);
 				else
 					*phys_addr_ret = UINT64_MAX;
 
-				it->it.virt_addr = (virt_addr | mask) + 1;
+				it->virt_addr = (virt_addr | mask) + 1;
 				return NULL;
 			}
 			table = entry & ~PT_MASK;
 			table_physical = true;
 		}
 
-		uint64_t index = get_index(it, virt_addr, level);
+		uint64_t index = get_index(it_arch, virt_addr, level);
 		err = drgn_program_read_memory(prog, &entry,
 					       table + (8 * index), 8,
 					       table_physical);
@@ -470,10 +485,9 @@ const struct drgn_architecture_info arch_info_ppc64 = {
 	.linux_kernel_get_initial_registers =
 		linux_kernel_get_initial_registers_ppc64,
 	.apply_elf_reloc = apply_elf_reloc_ppc64,
-	.linux_kernel_pgtable_iterator_create =
-		linux_kernel_pgtable_iterator_create_ppc64,
-	.linux_kernel_pgtable_iterator_destroy =
-		linux_kernel_pgtable_iterator_destroy_ppc64,
+	.linux_kernel_pgtable_iterator_arch_create =
+		linux_kernel_pgtable_iterator_arch_create_ppc64,
+	.linux_kernel_pgtable_iterator_arch_destroy = free,
 	.linux_kernel_pgtable_iterator_init =
 		linux_kernel_pgtable_iterator_init_ppc64,
 	.linux_kernel_pgtable_iterator_next =

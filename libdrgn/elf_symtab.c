@@ -73,7 +73,7 @@ drgn_error_lzma(lzma_ret code)
 		case LZMA_MEM_ERROR:
 			return &drgn_enomem;
 		case LZMA_OPTIONS_ERROR:
-			return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+			return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 						 "lzma: invalid options");
 		case LZMA_FORMAT_ERROR:
 		case LZMA_DATA_ERROR:
@@ -92,9 +92,17 @@ load_gnu_debugdata_file(struct drgn_module *module, Elf_Scn *gnu_debugdata_scn,
 {
 	Elf_Data *gnu_debugdata_data;
 	struct drgn_error *err;
-	err = read_elf_section(gnu_debugdata_scn, &gnu_debugdata_data);
+	err = drgn_elf_file_read_section(module->loaded_file, gnu_debugdata_scn,
+					 false, &gnu_debugdata_data);
 	if (err)
 		return err;
+
+	if (gnu_debugdata_data->d_size == 0) {
+		drgn_log_debug(module->prog,
+			       "%s: .gnu_debugdata is empty; ignoring",
+			       module->loaded_file->path);
+		return NULL;
+	}
 
 	_cleanup_(lzma_end) lzma_stream stream = LZMA_STREAM_INIT;
 	lzma_ret ret = lzma_stream_decoder(&stream, UINT64_MAX, 0);
@@ -122,6 +130,12 @@ load_gnu_debugdata_file(struct drgn_module *module, Elf_Scn *gnu_debugdata_scn,
 
 		bytes_decoded = (char *)stream.next_out - (char *)data;
 		if (ret == LZMA_STREAM_END) {
+			if (bytes_decoded == 0) {
+				drgn_log_debug(module->prog,
+					       "%s: .gnu_debugdata decompressed to empty; ignoring",
+					       module->loaded_file->path);
+				return NULL;
+			}
 			void *tmp = realloc(data, bytes_decoded);
 			if (tmp)
 				data = tmp;
@@ -143,16 +157,30 @@ load_gnu_debugdata_file(struct drgn_module *module, Elf_Scn *gnu_debugdata_scn,
 	    || !string_builder_null_terminate(&path))
 		return &drgn_enomem;
 
-	Elf *elf = elf_memory(data, bytes_decoded);
+	_cleanup_elf_end_ Elf *elf = elf_memory(data, bytes_decoded);
 	if (!elf)
 		return drgn_error_libelf();
 
+	// Relocatable files must have their section addresses set. We could do
+	// that here, but it doesn't really make sense for a .gnu_debugdata file
+	// to be relocatable. Reject it early instead.
+	GElf_Ehdr ehdr_mem, *ehdr = gelf_getehdr(elf, &ehdr_mem);
+	if (!ehdr)
+		return drgn_error_libelf();
+	if (ehdr->e_type == ET_REL) {
+		drgn_log_debug(module->prog,
+			       "%s: .gnu_debugdata is relocatable; ignoring",
+			       module->loaded_file->path);
+		return NULL;
+	}
+
 	err = drgn_elf_file_create(module, path.str, -1, data, elf, file_ret);
 	if (err)
-		elf_end(elf);
-	else
-		data = NULL;
-	return err;
+		return err;
+	// Owned by *file_ret now.
+	data = NULL;
+	elf = NULL;
+	return NULL;
 }
 #else
 static struct drgn_error *
@@ -177,8 +205,9 @@ set_elf_symtab(struct drgn_elf_symbol_table *symtab, struct drgn_elf_file *file,
 
 	struct drgn_error *err;
 	Elf_Data *data, *strtab_data;
-	if ((err = read_elf_section(symtab_scn, &data))
-	    || (err = read_elf_section(strtab_scn, &strtab_data)))
+	if ((err = drgn_elf_file_read_section(file, symtab_scn, false, &data))
+	    || (err = drgn_elf_file_read_section(file, strtab_scn, false,
+						 &strtab_data)))
 		return err;
 
 	truncate_elf_string_data(strtab_data);
@@ -189,7 +218,8 @@ set_elf_symtab(struct drgn_elf_symbol_table *symtab, struct drgn_elf_file *file,
 		Elf_Scn *shndx_scn = elf_getscn(file->elf, shndx_idx);
 		if (!shndx_scn)
 			return drgn_error_libelf();
-		err = read_elf_section(shndx_scn, &shndx_data);
+		err = drgn_elf_file_read_section(file, shndx_scn, false,
+						 &shndx_data);
 		if (err)
 			return err;
 	}

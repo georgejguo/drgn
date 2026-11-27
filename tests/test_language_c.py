@@ -236,6 +236,23 @@ class TestPrettyPrintTypeName(MockProgramTestCase):
             True,
         )
 
+    def test_pointer_to_function_returning_pointer_to_function(self):
+        self.assertTypeName(
+            self.prog.pointer_type(
+                self.prog.function_type(
+                    self.prog.pointer_type(
+                        self.prog.function_type(
+                            self.prog.int_type("int", 4, True), (), False
+                        )
+                    ),
+                    (),
+                    False,
+                )
+            ),
+            "int (*(*)(void))(void)",
+            True,
+        )
+
     def test_pointer_to_function_returning_pointer_to_const(self):
         i = self.prog.int_type("int", 4, True)
         self.assertTypeName(
@@ -337,6 +354,32 @@ class TestPrettyPrintTypeName(MockProgramTestCase):
         self.assertTypeName(
             self.prog.function_type(self.prog.int_type("int", 4, True), (), False),
             "int (void)",
+        )
+
+    def test_function_returning_pointer_to_function(self):
+        self.assertTypeName(
+            self.prog.function_type(
+                self.prog.pointer_type(
+                    self.prog.function_type(
+                        self.prog.int_type("int", 4, True), (), False
+                    )
+                ),
+                (),
+                False,
+            ),
+            "int (*(void))(void)",
+        )
+
+    def test_function_returning_pointer_to_array(self):
+        self.assertTypeName(
+            self.prog.function_type(
+                self.prog.pointer_type(
+                    self.prog.array_type(self.prog.int_type("int", 4, True), 4)
+                ),
+                (),
+                False,
+            ),
+            "int (*(void))[4]",
         )
 
     def test_pointer_to_anonymous_struct(self):
@@ -458,6 +501,18 @@ struct {
                 (TypeParameter(self.prog.int_type("int", 4, True), "j"),),
             ),
             "unsigned int foo(int j)",
+        )
+
+    def test_function_returning_pointer_to_function(self):
+        i = self.prog.int_type("int", 4, True)
+        handler = self.prog.pointer_type(
+            self.prog.function_type(self.prog.void_type(), (TypeParameter(i),), False)
+        )
+        self.assert_variable_declaration(
+            self.prog.function_type(
+                handler, (TypeParameter(i), TypeParameter(handler)), False
+            ),
+            "void (*foo(int, void (*)(int)))(int)",
         )
 
 
@@ -776,6 +831,16 @@ typedef struct {
             "int (void)",
         )
 
+    def test_anonymous_type_cycle(self):
+        type = self.prog.struct_type(None, 8, (TypeMember(lambda: type, "a"),))
+        self.assertRaises(RecursionError, str, type)
+
+    def test_parameter_cycle(self):
+        type = self.prog.function_type(
+            self.prog.void_type(), (TypeParameter(lambda: type, "p"),)
+        )
+        self.assertRaises(RecursionError, str, type)
+
 
 class TestLiteral(MockProgramTestCase):
     def test_int(self):
@@ -968,6 +1033,14 @@ class TestIntegerPromotion(MockProgramTestCase):
             +Object(self.prog, "unsigned long", value=1, bit_field_size=40),
             Object(self.prog, "unsigned long", value=1, bit_field_size=40),
         )
+
+    def test_bool_bit_field_bogus_int(self):
+        # A boolean bit field must be promoted even if the program has a bogus
+        # definition of int that can't represent it.
+        self.types.append(self.prog.int_type("int", 0, True))
+        self.types.append(self.prog.int_type("unsigned int", 0, False))
+        obj = Object(self.prog, "_Bool", value=1, bit_field_size=1)
+        self.assertRaises(Exception, operator.add, obj, obj)
 
     def test_enum(self):
         # Enums should be converted to their compatible type and then promoted.
@@ -1183,6 +1256,10 @@ class TestCommonRealType(MockProgramTestCase):
         type_ = self.prog.typedef_type("LONG", self.prog.type("long"))
         self.assertCommonRealType(type_, "int", type_)
 
+    def test_typedef_and_bit_field(self):
+        type_ = self.prog.typedef_type("LONG", self.prog.type("long"))
+        self.assertCommonRealType(type_, ("long", 48), type_)
+
 
 class TestOperators(MockProgramTestCase):
     def test_bool_arrays(self):
@@ -1258,6 +1335,61 @@ class TestOperators(MockProgramTestCase):
         self.assertIdentical(
             cast("_Bool", Object(self.prog, "void *", 1)),
             Object(self.prog, "_Bool", True),
+        )
+
+    def test_cast_floating_point_to_integer(self):
+        # Truncation towards zero.
+        for value, expected in ((1.9, 1), (-1.9, -1), (0.5, 0), (-0.5, 0), (-5.0, -5)):
+            with self.subTest(value=value):
+                self.assertIdentical(
+                    cast("int", self.double(value)), self.int(expected)
+                )
+
+        # NaN and saturation.
+        nan = float("nan")
+        inf = float("inf")
+        for type_name, min_, max_ in (
+            ("int", -(2**31), 2**31 - 1),
+            ("unsigned int", 0, 2**32 - 1),
+            ("long", -(2**63), 2**63 - 1),
+            ("unsigned long", 0, 2**64 - 1),
+        ):
+            for value, expected in (
+                (nan, 0),
+                (inf, max_),
+                (-inf, min_),
+                (1e300, max_),
+                (-1e300, min_),
+                # Just out of range.
+                (float(max_ + 1), max_),
+                (float(min_ - 1), min_),
+            ):
+                with self.subTest(type=type_name, value=value):
+                    self.assertIdentical(
+                        cast(type_name, self.double(value)),
+                        Object(self.prog, type_name, expected),
+                    )
+
+        # Saturation is to the range of the destination type.
+        self.assertIdentical(cast("int", self.double(1e10)), self.int(2**31 - 1))
+        self.assertIdentical(cast("int", self.double(-1e10)), self.int(-(2**31)))
+        self.assertIdentical(
+            cast("unsigned int", self.double(5e9)),
+            self.unsigned_int(2**32 - 1),
+        )
+
+        # Values in range are not affected.
+        self.assertIdentical(
+            cast("int", self.double(2147483647.0)), self.int(2**31 - 1)
+        )
+        self.assertIdentical(
+            cast("int", self.double(-2147483648.0)), self.int(-(2**31))
+        )
+        self.assertIdentical(
+            cast("unsigned int", self.double(3e9)), self.unsigned_int(3000000000)
+        )
+        self.assertIdentical(
+            cast("long", self.double(-9223372036854775808.0)), self.long(-(2**63))
         )
 
     def _test_arithmetic(
@@ -1433,6 +1565,12 @@ class TestOperators(MockProgramTestCase):
         self.assertIdentical(void_ptr + 1, void_ptr1)
         self.assertIdentical(1 + void_ptr, void_ptr1)
 
+        void_ptr3 = Object(self.prog, "void *", 0x80000000FFFF0000)
+        self.assertIdentical(void_ptr + self.long(2**63), void_ptr3)
+        self.assertIdentical(void_ptr - self.long(2**63), void_ptr3)
+        self.assertIdentical(void_ptr + self.long(-(2**63)), void_ptr3)
+        self.assertIdentical(void_ptr - self.long(-(2**63)), void_ptr3)
+
     def test_sub(self):
         self._test_arithmetic(operator.sub, 4, 2, 2, floating_point=True)
 
@@ -1469,6 +1607,7 @@ class TestOperators(MockProgramTestCase):
 
         # Integer overflow.
         self.assertIdentical(self.int(0x8000) * self.int(0x10000), self.int(-(2**31)))
+        self.assertIdentical(self.long(-(2**63)) * self.long(-(2**63)), self.long(0))
 
         self.assertIdentical(
             self.unsigned_int(0x8000) * self.int(0x10000), self.unsigned_int(2**31)
@@ -1505,6 +1644,11 @@ class TestOperators(MockProgramTestCase):
             ZeroDivisionError, operator.truediv, self.double(1), self.double(0)
         )
 
+        # INT{,64}_MIN / -1 is undefined behavior and traps on some platforms.
+        # We should wrap.
+        self.assertIdentical(self.long(-(2**63)) / self.long(-1), self.long(-(2**63)))
+        self.assertIdentical(self.int(-(2**31)) / self.int(-1), self.int(-(2**31)))
+
         self._test_pointer_type_errors(operator.truediv)
 
     def test_mod(self):
@@ -1521,6 +1665,11 @@ class TestOperators(MockProgramTestCase):
         self.assertRaises(
             ZeroDivisionError, operator.mod, self.unsigned_int(1), self.unsigned_int(0)
         )
+
+        # INT{,64}_MIN % -1 is undefined behavior and traps on some platforms.
+        # We should handle it.
+        self.assertIdentical(self.long(-(2**63)) % self.long(-1), self.long(0))
+        self.assertIdentical(self.int(-(2**31)) % self.int(-1), self.int(0))
 
         self._test_pointer_type_errors(operator.mod)
         self._test_floating_type_errors(operator.mod)
@@ -2499,6 +2648,20 @@ class TestImplicitConvert(MockProgramTestCase):
             Object(self.prog, type1, 0x8),
         )
 
+    def test_function_pointer_parameter_cycle(self):
+        type1 = self.prog.function_type(
+            self.prog.type("void"), (TypeParameter(lambda: type1),)
+        )
+        type2 = self.prog.function_type(
+            self.prog.type("void"), (TypeParameter(lambda: type2),)
+        )
+        self.assertRaises(
+            RecursionError,
+            implicit_convert,
+            self.prog.pointer_type(type1),
+            Object(self.prog, self.prog.pointer_type(type2), 0x8),
+        )
+
     def test_function_pointers_with_different_is_variadic(self):
         type1 = self.prog.pointer_type(
             self.prog.function_type(self.prog.type("int"), (), is_variadic=False)
@@ -3202,6 +3365,48 @@ class TestPrettyPrintObject(MockProgramTestCase):
         self.assertEqual(str(Object(self.prog, "int []", address=0)), "(int []){}")
         self.assertEqual(str(Object(self.prog, "int [0]", address=0)), "(int [0]){}")
 
+    def test_flexible_array_member(self):
+        self.add_memory_segment((99).to_bytes(4, "little"), virt_addr=0xFFFF0000)
+        obj = Object(
+            self.prog,
+            self.prog.struct_type(
+                "foo",
+                4,
+                (
+                    TypeMember(self.prog.int_type("int", 4, True), "n", 0),
+                    TypeMember(
+                        self.prog.array_type(self.prog.int_type("int", 4, True)),
+                        "a",
+                        32,
+                    ),
+                ),
+            ),
+            address=0xFFFF0000,
+        )
+        self.assertEqual(
+            str(obj),
+            """\
+(struct foo){
+	.n = (int)99,
+	.a = (int []){},
+}""",
+        )
+        self.assertEqual(
+            str(obj.read_()),
+            """\
+(struct foo){
+	.n = (int)99,
+	.a = (int [])<absent>,
+}""",
+        )
+
+        expected = """\
+(struct foo){
+	.n = (int)99,
+}"""
+        self.assertEqual(obj.format_(implicit_members=False), expected)
+        self.assertEqual(obj.read_().format_(implicit_members=False), expected)
+
     def test_array_zeroes(self):
         segment = bytearray(16)
         self.add_memory_segment(segment, virt_addr=0xFFFF0000)
@@ -3420,6 +3625,16 @@ class TestPrettyPrintObject(MockProgramTestCase):
 }""",
         )
 
+    def test_big_pointer(self):
+        self.assertEqual(
+            Object(
+                self.prog,
+                self.prog.pointer_type(self.prog.void_type(), size=16),
+                0x0123456789ABCDEFFEDCBA9876543210,
+            ).format_(),
+            "(void *)0x123456789abcdeffedcba9876543210",
+        )
+
     def test_integer_base_array(self):
         self.assertEqual(
             Object(self.prog, "int [2]", [0, 13]).format_(integer_base=16),
@@ -3430,3 +3645,22 @@ class TestPrettyPrintObject(MockProgramTestCase):
         self.add_memory_segment((13).to_bytes(4, "little"), virt_addr=0xFFFF0000)
         obj = Object(self.prog, "int *", value=0xFFFF0000)
         self.assertEqual(obj.format_(integer_base=8), "*(int *)0xffff0000 = 015")
+
+    def test_member_cycle(self):
+        self.add_memory_segment(bytes(8), virt_addr=0xFFFF0000)
+        type = self.prog.struct_type("foo", 8, (TypeMember(lambda: type, "a"),))
+        obj = Object(self.prog, type, address=0xFFFF0000)
+        self.assertRaises(RecursionError, str, obj)
+        self.assertRaises(RecursionError, obj.format_)
+
+    def test_member_cycle_implicit_members(self):
+        self.add_memory_segment(bytes(8), virt_addr=0xFFFF0000)
+        type = self.prog.struct_type("foo", 8, (TypeMember(lambda: type, "a"),))
+        obj = Object(self.prog, type, address=0xFFFF0000)
+        self.assertRaises(RecursionError, obj.format_, implicit_members=False)
+
+    def test_anonymous_member_cycle(self):
+        self.add_memory_segment(bytes(8), virt_addr=0xFFFF0000)
+        type = self.prog.struct_type("foo", 8, (TypeMember(lambda: type),))
+        obj = Object(self.prog, type, address=0xFFFF0000)
+        self.assertRaises(RecursionError, str, obj)

@@ -45,6 +45,18 @@ from tools.fsrefs import main
 UPROBE_TYPE_PATH = Path("/sys/bus/event_source/devices/uprobe/type")
 
 
+def mkfs_btrfs_args():
+    args = ["mkfs.btrfs", "-qf", "-s", str(mmap.PAGESIZE)]
+    # btrfs-progs 6.19 enabled block-group-tree by default, which can only be
+    # mounted since Linux 6.1. Disable it if btrfs-progs supports it.
+    if "block-group-tree" in subprocess.check_output(
+        ["mkfs.btrfs", "-O", "list-all"], stderr=subprocess.STDOUT, text=True
+    ):
+        args.append("-O")
+        args.append("^block-group-tree")
+    return args
+
+
 class TestFsRefs(LinuxKernelTestCase):
     def setUp(self):
         super().setUp()
@@ -210,10 +222,11 @@ class TestFsRefs(LinuxKernelTestCase):
 
     @skip_unless_have_test_disk
     def test_super_block_on_block_device(self):
+        self.require_module("btrfs")
         disk = os.environ["DRGN_TEST_DISK"]
         for fstype, mkfs in (
             ("ext2", ("mke2fs", "-qF")),
-            ("btrfs", ("mkfs.btrfs", "-qf", "-s", str(mmap.PAGESIZE))),
+            ("btrfs", mkfs_btrfs_args()),
         ):
             with self.subTest(fstype=fstype):
                 subprocess.check_call([*mkfs, disk])
@@ -235,9 +248,10 @@ class TestFsRefs(LinuxKernelTestCase):
 
     @skip_unless_have_test_disk
     def test_btrfs_subvolume(self):
+        self.require_module("btrfs")
         disk = os.environ["DRGN_TEST_DISK"]
         with contextlib.ExitStack() as exit_stack:
-            subprocess.check_call(["mkfs.btrfs", "-qf", "-s", str(mmap.PAGESIZE), disk])
+            subprocess.check_call([*mkfs_btrfs_args(), disk])
 
             mount(disk, self._tmp, "btrfs")
             exit_stack.callback(umount, self._tmp)
@@ -355,6 +369,7 @@ class TestFsRefs(LinuxKernelTestCase):
             )
 
     def test_loop_device(self):
+        self.require_module("loop")
         path = self._tmp / "file"
         with open(path, "wb") as f:
             os.ftruncate(f.fileno(), 1024 * 1024)

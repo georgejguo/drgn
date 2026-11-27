@@ -1112,46 +1112,45 @@ bool drgn_type_is_scalar(struct drgn_type *type)
 LIBDRGN_PUBLIC struct drgn_error *drgn_type_sizeof(struct drgn_type *type,
 						   uint64_t *ret)
 {
-	struct drgn_error *err;
-	enum drgn_type_kind kind = drgn_type_kind(type);
-
-	if (!drgn_type_is_complete(type)) {
-		return drgn_error_format(DRGN_ERROR_TYPE,
-					 "cannot get size of incomplete %s type",
-					 drgn_type_kind_spelling[kind]);
-	}
-	SWITCH_ENUM(kind) {
-	case DRGN_TYPE_INT:
-	case DRGN_TYPE_BOOL:
-	case DRGN_TYPE_FLOAT:
-	case DRGN_TYPE_POINTER:
-		*ret = drgn_type_size(type);
-		return NULL;
-	case DRGN_TYPE_STRUCT:
-	case DRGN_TYPE_UNION:
-	case DRGN_TYPE_CLASS:
-		*ret = drgn_type_size(type);
-		return NULL;
-	case DRGN_TYPE_ENUM:
-	case DRGN_TYPE_TYPEDEF:
-		return drgn_type_sizeof(drgn_type_type(type).type, ret);
-	case DRGN_TYPE_ARRAY:
-		err = drgn_type_sizeof(drgn_type_type(type).type, ret);
-		if (err)
-			return err;
-		if (__builtin_mul_overflow(*ret, drgn_type_length(type), ret)) {
-			return drgn_error_create(DRGN_ERROR_OVERFLOW,
-						 "type size is too large");
+	uint64_t size = 1;
+	for (;;) {
+		if (!drgn_type_is_complete(type)) {
+			return drgn_error_incomplete_type("cannot get size of %s type",
+							  type);
 		}
-		return NULL;
-	case DRGN_TYPE_VOID:
-		return drgn_error_create(DRGN_ERROR_TYPE,
-					 "cannot get size of void type");
-	case DRGN_TYPE_FUNCTION:
-		return drgn_error_create(DRGN_ERROR_TYPE,
-					 "cannot get size of function type");
-	default:
-		UNREACHABLE();
+		SWITCH_ENUM(drgn_type_kind(type)) {
+		case DRGN_TYPE_INT:
+		case DRGN_TYPE_BOOL:
+		case DRGN_TYPE_FLOAT:
+		case DRGN_TYPE_POINTER:
+		case DRGN_TYPE_STRUCT:
+		case DRGN_TYPE_UNION:
+		case DRGN_TYPE_CLASS:
+			if (__builtin_mul_overflow(size, drgn_type_size(type),
+						   &size)) {
+				return drgn_error_create(DRGN_ERROR_OVERFLOW,
+							 "type size is too large");
+			}
+			*ret = size;
+			return NULL;
+		case DRGN_TYPE_ARRAY:
+			if (__builtin_mul_overflow(size, drgn_type_length(type),
+						   &size)) {
+				return drgn_error_create(DRGN_ERROR_OVERFLOW,
+							 "type size is too large");
+			}
+			fallthrough;
+		case DRGN_TYPE_ENUM:
+		case DRGN_TYPE_TYPEDEF:
+			type = drgn_type_type(type).type;
+			break;
+		case DRGN_TYPE_FUNCTION:
+			return drgn_error_create(DRGN_ERROR_TYPE,
+						 "cannot get size of function type");
+		case DRGN_TYPE_VOID: // Handled by drgn_type_is_complete() check.
+		default:
+			UNREACHABLE();
+		}
 	}
 }
 
@@ -1609,6 +1608,8 @@ static struct drgn_error *
 drgn_type_cache_members(struct drgn_type *outer_type,
 			struct drgn_type *type, uint64_t bit_offset)
 {
+	drgn_recursion_guard(1000, "maximum anonymous member depth exceeded");
+
 	struct drgn_program *prog = drgn_type_program(outer_type);
 
 	if (!drgn_type_has_members(type))
@@ -1665,7 +1666,7 @@ drgn_type_offsetof(struct drgn_type *type, const char *member_designator,
 	if (err)
 		return err;
 	if (bit_offset % 8) {
-		return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 					 "member is not byte-aligned");
 	}
 	*ret = bit_offset / 8;
@@ -1771,5 +1772,29 @@ drgn_type_has_member_len(struct drgn_type *type, const char *member_name,
 	if (err)
 		return err;
 	*ret = member != NULL;
+	return NULL;
+}
+
+LIBDRGN_PUBLIC struct drgn_error *
+drgn_type_element_info(struct drgn_type *type, bool *is_pointer_ret,
+		       struct drgn_qualified_type *element_type_ret,
+		       uint64_t *element_bit_size_ret)
+{
+	struct drgn_error *err;
+
+	struct drgn_type *underlying_type = drgn_underlying_type(type);
+	bool is_pointer = drgn_type_kind(underlying_type) == DRGN_TYPE_POINTER;
+	bool is_array = drgn_type_kind(underlying_type) == DRGN_TYPE_ARRAY;
+	if (!is_pointer && !is_array)
+		return drgn_type_error("'%s' is not an array or pointer", type);
+
+	struct drgn_qualified_type element_type =
+		drgn_type_type(underlying_type);
+	err = drgn_type_bit_size(element_type.type, element_bit_size_ret);
+	if (err)
+		return err;
+
+	*is_pointer_ret = is_pointer;
+	*element_type_ret = element_type;
 	return NULL;
 }

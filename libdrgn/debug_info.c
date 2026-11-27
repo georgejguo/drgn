@@ -45,12 +45,6 @@
 #include "serialize.h"
 #include "util.h"
 
-#define _cleanup_elf_end_ _cleanup_(elf_endp)
-static inline void elf_endp(Elf **elfp)
-{
-	elf_end(*elfp);
-}
-
 #if !_ELFUTILS_PREREQ(0, 175)
 // If we don't have dwelf_elf_begin(), this is equivalent except that it doesn't
 // handle compressed files.
@@ -162,6 +156,8 @@ drgn_module_address_range_key(const struct drgn_module_address_range *entry)
 DEFINE_BINARY_SEARCH_TREE_FUNCTIONS(drgn_module_address_tree, node,
 				    drgn_module_address_range_key,
 				    binary_search_tree_scalar_cmp, splay);
+
+DEFINE_VECTOR(uint64_pair_vector, uint64_t [2]);
 
 static void drgn_module_free_section_addresses(struct drgn_module *module)
 {
@@ -425,6 +421,15 @@ struct drgn_error *drgn_module_find_or_create_extra(struct drgn_program *prog,
 					  ret, new_ret);
 }
 
+static void drgn_split_dwarf_elf_file_destroy(struct drgn_elf_file *file)
+{
+	// The Elf and Dwarf handles in a split DWARF file are borrowed from the
+	// parent Dwarf handle.
+	file->elf = NULL;
+	file->_dwarf = NULL;
+	drgn_elf_file_destroy(file);
+}
+
 static void
 drgn_module_clear_wanted_supplementary_debug_file(struct drgn_module *module)
 {
@@ -448,6 +453,10 @@ static void drgn_module_destroy(struct drgn_module *module)
 	drgn_module_orc_info_deinit(module);
 	drgn_module_dwarf_info_deinit(module);
 	drgn_module_clear_wanted_supplementary_debug_file(module);
+	hash_table_for_each(drgn_elf_file_dwarf_table, it,
+			    &module->split_dwarf_files)
+		drgn_split_dwarf_elf_file_destroy(*it.entry);
+	drgn_elf_file_dwarf_table_deinit(&module->split_dwarf_files);
 	drgn_elf_file_destroy(module->gnu_debugdata_file);
 	drgn_elf_file_destroy(module->supplementary_debug_file);
 	if (module->debug_file != module->loaded_file)
@@ -543,9 +552,11 @@ static struct drgn_error *
 drgn_check_module_address_range_overlap(struct drgn_module *module,
 					uint64_t start, uint64_t end)
 {
-	for (auto it = drgn_module_address_tree_search_le(&module->prog->dbinfo.modules_by_address,
-							  &start);
-	     it.entry && it.entry->start < end;
+	auto it = drgn_module_address_tree_search_le(&module->prog->dbinfo.modules_by_address,
+						     &start);
+	if (!it.entry)
+		it = drgn_module_address_tree_first(&module->prog->dbinfo.modules_by_address);
+	for (; it.entry && it.entry->start < end;
 	     it = drgn_module_address_tree_next(it)) {
 		if (start < it.entry->end && it.entry->module != module) {
 			return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
@@ -1176,10 +1187,10 @@ drgn_module_set_wanted_gnu_debugaltlink(struct drgn_module *module,
 	struct drgn_error *err;
 	struct drgn_program *prog = module->prog;
 
-	// We don't cache .gnu_debugaltlink, and it doesn't need relocation, so
-	// don't use drgn_elf_file_read_section().
 	Elf_Data *data;
-	err = read_elf_section(file->scns[DRGN_SCN_GNU_DEBUGALTLINK], &data);
+	err = drgn_elf_file_read_section(file,
+					 file->scns[DRGN_SCN_GNU_DEBUGALTLINK],
+					 false, &data);
 	if (err) {
 		if (!drgn_error_is_fatal(err)) {
 			drgn_error_log_debug(prog, err,
@@ -1191,9 +1202,10 @@ drgn_module_set_wanted_gnu_debugaltlink(struct drgn_module *module,
 		return err;
 	}
 
-	const char *debugaltlink = data->d_buf;
-	const char *nul = memchr(debugaltlink, 0, data->d_size);
-	if (!nul || nul + 1 == debugaltlink + data->d_size) {
+	const char *debugaltlink = data->d_buf, *nul;
+	if (data->d_size == 0
+	    || !(nul = memchr(debugaltlink, 0, data->d_size))
+	    || nul + 1 == debugaltlink + data->d_size) {
 		drgn_log_debug(prog,
 			       "%s: couldn't parse .gnu_debugaltlink; ignoring debug info",
 			       file->path);
@@ -1551,14 +1563,19 @@ drgn_module_maybe_use_elf_file(struct drgn_module *module,
 			       module->name, module->build_id_str);
 	}
 	if (elf_start < elf_end) {
-		drgn_log_debug(prog,
-			       "%s: set address range 0x%" PRIx64
-			       "-0x%" PRIx64 " from file", module->name,
-			       elf_start, elf_end);
 		err = drgn_module_set_address_range(module, elf_start, elf_end);
-		// This can only fail if the address range is invalid, which we
-		// just checked for.
-		assert(!err);
+		if (err) {
+			drgn_error_log_debug(prog, err,
+					     "%s: couldn't set address range: ",
+					     module->name);
+			drgn_error_destroy(err);
+			err = NULL;
+		} else {
+			drgn_log_debug(prog,
+				       "%s: set address range 0x%" PRIx64
+				       "-0x%" PRIx64 " from file", module->name,
+				       elf_start, elf_end);
+		}
 	}
 
 	if (use_loaded) {
@@ -1735,6 +1752,13 @@ drgn_module_try_file_internal(struct drgn_module *module, const char *path,
 	// fd and elf are owned by the drgn_elf_file now.
 	fd = -1;
 	elf = NULL;
+
+	if (is_gnu_debugaltlink_file && !drgn_elf_file_has_dwarf(file)) {
+		drgn_log_debug(prog, "%s has no debug info; ignoring", path);
+		drgn_elf_file_destroy(file);
+		return NULL;
+	}
+
 	return drgn_module_maybe_use_elf_file(module, file,
 					      is_gnu_debugaltlink_file);
 }
@@ -1825,6 +1849,40 @@ drgn_module_try_vdso_in_core(struct drgn_module *module,
 		drgn_log_debug(prog, "couldn't read vDSO: %s", elf_errmsg(-1));
 		return NULL;
 	}
+
+	// The Linux kernel maps the entire vDSO file. However, before QEMU
+	// commit 6e9dcfb906f7 ("linux-user: Fix GDB complaining about
+	// system-supplied DSO string table index") (in v9.2.0), QEMU user-mode
+	// emulation only mapped the loadable segment, which doesn't include the
+	// section headers. As a result, section headers are read as zeroes,
+	// which causes failures later. Detect this and hack around it by
+	// clobbering the ELF header so that libelf ignores sections.
+	size_t shstrndx;
+	if (elf_nextscn(elf, NULL)
+	    && (elf_getshdrstrndx(elf, &shstrndx)
+		|| !elf_strptr(elf, shstrndx, 0))) {
+		drgn_log_debug(prog,
+			       "vDSO has invalid section headers; ignoring them");
+		elf_end(elf);
+		if (image[EI_CLASS] == ELFCLASS64) {
+			Elf64_Ehdr *ehdr = (Elf64_Ehdr *)image;
+			ehdr->e_shoff = 0;
+			ehdr->e_shnum = 0;
+			ehdr->e_shstrndx = 0;
+		} else {
+			Elf32_Ehdr *ehdr = (Elf32_Ehdr *)image;
+			ehdr->e_shoff = 0;
+			ehdr->e_shnum = 0;
+			ehdr->e_shstrndx = 0;
+		}
+		elf = elf_memory(image, size);
+		if (!elf) {
+			drgn_log_debug(prog, "couldn't read vDSO: %s",
+				       elf_errmsg(-1));
+			return NULL;
+		}
+	}
+
 	struct drgn_elf_file *file;
 	err = drgn_elf_file_create(module, "[vdso]", -1, image, elf, &file);
 	if (err) {
@@ -1865,6 +1923,15 @@ drgn_module_try_supplementary_debug_file_log(struct drgn_module *module,
 		       debugaltlink_build_id_str, debug_file_path);
 }
 
+static bool
+drgn_module_wanted_supplementary_debug_file_is_new(struct drgn_module *module,
+						   uint64_t orig_supplementary_file_generation)
+{
+	return module->wanted_supplementary_debug_file
+	       && module->wanted_supplementary_debug_file->generation
+		  > orig_supplementary_file_generation;
+}
+
 static struct drgn_error *
 drgn_module_try_standard_supplementary_files(struct drgn_module *module,
 					     const struct drgn_debug_info_options *options)
@@ -1886,6 +1953,12 @@ drgn_module_try_standard_supplementary_files(struct drgn_module *module,
 	drgn_module_try_supplementary_debug_file_log(module,
 						     "trying standard paths for");
 
+	// debug_file_path and debugaltlink_path are borrowed from the wanted
+	// supplementary debug file, which is freed if we try a file that
+	// replaces it. If that happens, we can't use them.
+	uint64_t orig_supplementary_file_generation =
+		module->prog->dbinfo.supplementary_file_generation;
+
 	STRING_BUILDER(sb);
 	const char *slash;
 	if (debugaltlink_path[0] == '/'
@@ -1906,7 +1979,9 @@ drgn_module_try_standard_supplementary_files(struct drgn_module *module,
 						    NULL);
 	}
 	if (err
-	    || module->debug_file_status != DRGN_MODULE_FILE_WANT_SUPPLEMENTARY)
+	    || module->debug_file_status != DRGN_MODULE_FILE_WANT_SUPPLEMENTARY
+	    || drgn_module_wanted_supplementary_debug_file_is_new(module,
+					orig_supplementary_file_generation))
 		return err;
 
 	// All of the Linux distributions that use gnu_debugaltlink that I'm
@@ -1942,20 +2017,13 @@ drgn_module_try_standard_supplementary_files(struct drgn_module *module,
 							    true, NULL);
 			if (err
 			    || module->debug_file_status
-			       != DRGN_MODULE_FILE_WANT_SUPPLEMENTARY)
+			       != DRGN_MODULE_FILE_WANT_SUPPLEMENTARY
+			    || drgn_module_wanted_supplementary_debug_file_is_new(module,
+						orig_supplementary_file_generation))
 				return err;
 		}
 	}
 	return NULL;
-}
-
-static bool
-drgn_module_wanted_supplementary_debug_file_is_new(struct drgn_module *module,
-						   uint64_t orig_supplementary_file_generation)
-{
-	return module->wanted_supplementary_debug_file
-	       && module->wanted_supplementary_debug_file->generation
-		  > orig_supplementary_file_generation;
 }
 
 struct drgn_error *
@@ -1990,6 +2058,41 @@ struct drgn_map_files_segment {
 
 DEFINE_VECTOR(drgn_map_files_segment_vector, struct drgn_map_files_segment);
 
+struct drgn_map_files_segments {
+	struct drgn_map_files_segment_vector vector;
+	// Whether the segments are already sorted by start address. The Linux
+	// kernel always returns these entries in order, but we check and sort
+	// afterwards if not just in case.
+	bool sorted;
+};
+
+static void
+drgn_map_files_segments_deinit(struct drgn_map_files_segments *segments)
+{
+	drgn_map_files_segment_vector_deinit(&segments->vector);
+}
+
+#define DRGN_MAP_FILES_SEGMENTS(name)					\
+	_cleanup_(drgn_map_files_segments_deinit)			\
+	struct drgn_map_files_segments name = { VECTOR_INIT, true }
+
+static struct drgn_error *
+drgn_add_map_files_segment(struct drgn_map_files_segments *segments,
+			   uint64_t start, uint64_t end)
+{
+	if (!drgn_map_files_segment_vector_empty(&segments->vector)
+	    && start
+	       < drgn_map_files_segment_vector_last(&segments->vector)->start)
+		segments->sorted = false;
+	struct drgn_map_files_segment *entry =
+		drgn_map_files_segment_vector_append_entry(&segments->vector);
+	if (!entry)
+		return &drgn_enomem;
+	entry->start = start;
+	entry->end = end;
+	return NULL;
+}
+
 static inline int drgn_map_files_segment_compare(const void *_a, const void *_b)
 {
 	const struct drgn_map_files_segment *a = _a;
@@ -1999,17 +2102,14 @@ static inline int drgn_map_files_segment_compare(const void *_a, const void *_b)
 
 static void
 drgn_debug_info_set_map_files_segments(struct drgn_debug_info *dbinfo,
-				       struct drgn_map_files_segment_vector *segments,
-				       bool sorted)
+				       struct drgn_map_files_segments *segments)
 {
 	free(dbinfo->map_files_segments);
-	drgn_map_files_segment_vector_shrink_to_fit(segments);
-	drgn_map_files_segment_vector_steal(segments,
+	drgn_map_files_segment_vector_shrink_to_fit(&segments->vector);
+	drgn_map_files_segment_vector_steal(&segments->vector,
 					    &dbinfo->map_files_segments,
 					    &dbinfo->num_map_files_segments);
-	// The Linux kernel always returns these entries in order, but sort it
-	// just in case.
-	if (!sorted) {
+	if (!segments->sorted) {
 		qsort(dbinfo->map_files_segments,
 		      dbinfo->num_map_files_segments,
 		      sizeof(dbinfo->map_files_segments[0]),
@@ -2079,24 +2179,21 @@ drgn_module_try_proc_files_for_shared_library(struct drgn_module *module,
 		drgn_log_debug(prog, "%s: %m", path);
 		return NULL;
 	}
-	VECTOR(drgn_map_files_segment_vector, segments);
-	bool sorted = true;
+	DRGN_MAP_FILES_SEGMENTS(segments);
 	bool found = false;
 	struct dirent *ent;
 	while ((errno = 0, ent = readdir(dir))) {
-		struct drgn_map_files_segment segment;
-		if (sscanf(ent->d_name, "%" SCNx64 "-%" SCNx64, &segment.start,
-			   &segment.end) != 2)
+		uint64_t segment_start, segment_end;
+		if (sscanf(ent->d_name, "%" SCNx64 "-%" SCNx64, &segment_start,
+			   &segment_end) != 2)
 			continue;
 
-		if (!drgn_map_files_segment_vector_empty(&segments)
-		    && segment.start
-		       < drgn_map_files_segment_vector_last(&segments)->start)
-			sorted = false;
-		if (!drgn_map_files_segment_vector_append(&segments, &segment))
-			return &drgn_enomem;
+		err = drgn_add_map_files_segment(&segments, segment_start,
+						 segment_end);
+		if (err)
+			return err;
 
-		if (segment.start <= address && address < segment.end
+		if (segment_start <= address && address < segment_end
 		    && !found
 		    && strlen(ent->d_name) + 1 < sizeof(path) - dir_len) {
 			found = true;
@@ -2125,8 +2222,7 @@ drgn_module_try_proc_files_for_shared_library(struct drgn_module *module,
 	if (errno)
 		return drgn_error_create_os("readdir", errno, path);
 
-	drgn_debug_info_set_map_files_segments(&prog->dbinfo, &segments,
-					       sorted);
+	drgn_debug_info_set_map_files_segments(&prog->dbinfo, &segments);
 
 	if (!found) {
 		drgn_log_debug(prog,
@@ -2228,7 +2324,7 @@ static const char *find_dollar_origin(const char *s, const char **end_ret)
 		if (strstartswith(dollar + 1, "ORIGIN")) {
 			s = dollar + (sizeof("$ORIGIN") - 1);
 			// Skip it if it doesn't end at a word boundary.
-			if (*s == '_' || isalnum(*s))
+			if (*s == '_' || isalnum((unsigned char)*s))
 				continue;
 			*end_ret = s;
 			break;
@@ -2255,10 +2351,10 @@ drgn_module_try_files_by_gnu_debuglink(struct drgn_module *module,
 	struct drgn_elf_file *file = module->loaded_file;
 	if (!file || !file->scns[DRGN_SCN_GNU_DEBUGLINK])
 		return NULL;
-	// We don't cache .gnu_debuglink, and it doesn't need relocation, so
-	// don't use drgn_elf_file_read_section().
 	Elf_Data *data;
-	err = read_elf_section(file->scns[DRGN_SCN_GNU_DEBUGLINK], &data);
+	err = drgn_elf_file_read_section(file,
+					 file->scns[DRGN_SCN_GNU_DEBUGLINK],
+					 false, &data);
 	if (err) {
 		if (!drgn_error_is_fatal(err)) {
 			drgn_error_log_debug(prog, err,
@@ -3375,12 +3471,15 @@ struct drgn_mapped_file_segments {
 	bool sorted;
 };
 
-#define DRGN_MAPPED_FILE_SEGMENTS_INIT { VECTOR_INIT, true }
-
-static void drgn_mapped_file_segments_abort(struct drgn_mapped_file_segments *segments)
+static void
+drgn_mapped_file_segments_deinit(struct drgn_mapped_file_segments *segments)
 {
 	drgn_mapped_file_segment_vector_deinit(&segments->vector);
 }
+
+#define DRGN_MAPPED_FILE_SEGMENTS(name)					\
+	_cleanup_(drgn_mapped_file_segments_deinit)			\
+	struct drgn_mapped_file_segments name = { VECTOR_INIT, true }
 
 static struct drgn_error *
 drgn_add_mapped_file_segment(struct drgn_mapped_file_segments *segments,
@@ -3575,20 +3674,20 @@ userspace_loaded_module_iterator_read_ehdr(struct userspace_loaded_module_iterat
 
 static struct drgn_error *
 userspace_loaded_module_iterator_read_phdrs(struct userspace_loaded_module_iterator *it,
-					    uint64_t address, uint16_t phnum)
+					    uint64_t address, uint64_t phnum)
 {
 	struct drgn_error *err;
 	struct drgn_program *prog = it->it.prog;
-	uint32_t phentsize =
+	size_t phentsize =
 		(drgn_platform_is_64_bit(&prog->platform)
 		 ? sizeof(Elf64_Phdr) : sizeof(Elf32_Phdr));
-	uint32_t phdrs_size = (uint32_t)phnum * phentsize;
-	if (phdrs_size > MAX_MEMORY_READ_FOR_DEBUG_INFO) {
+	if (phnum > MAX_MEMORY_READ_FOR_DEBUG_INFO / phentsize) {
 		drgn_log_debug(prog,
-			       "program header table is unreasonably large (%" PRIu32 " bytes); ignoring",
-			       phdrs_size);
+			       "too many program headers (%" PRIu64 "); ignoring",
+			       phnum);
 		return &drgn_not_found;
 	}
+	size_t phdrs_size = phnum * phentsize;
 	if (!alloc_or_reuse(&it->phdrs_buf, &it->phdrs_buf_capacity,
 			    phdrs_size))
 		return &drgn_enomem;
@@ -3718,7 +3817,7 @@ userspace_loaded_module_iterator_read_main_phdrs(struct userspace_loaded_module_
 	// dyn_memsz last seen with GCC 9.
 	uint64_t phdr_vaddr, dyn_vaddr = 0, dyn_memsz = 0;
 	bool have_phdr_vaddr = false, have_dyn = false;
-	for (uint16_t i = 0; i < prog->auxv.at_phnum; i++) {
+	for (size_t i = 0; i < prog->auxv.at_phnum; i++) {
 		GElf_Phdr phdr;
 		userspace_loaded_module_iterator_phdr(it, i, &phdr);
 		if (phdr.p_type == PT_LOAD && phdr.p_offset <= it->main_phoff
@@ -3761,6 +3860,17 @@ userspace_loaded_module_iterator_read_main_phdrs(struct userspace_loaded_module_
 	return NULL;
 }
 
+static int uint64_pair_compar(const void *lhs, const void *rhs)
+{
+	const uint64_t (*left_range)[2] = lhs, (*right_range)[2] = rhs;
+	if ((*left_range)[0] < (*right_range)[0])
+		return -1;
+	else if ((*left_range)[0] == (*right_range)[0])
+		return 0;
+	else
+		return 1;
+}
+
 static struct drgn_error *
 identify_module_from_phdrs(struct userspace_loaded_module_iterator *it,
 			   struct drgn_module *module, size_t phnum,
@@ -3769,14 +3879,35 @@ identify_module_from_phdrs(struct userspace_loaded_module_iterator *it,
 	struct drgn_error *err;
 	struct drgn_program *prog = it->it.prog;
 
-	uint64_t start = UINT64_MAX, end = 0;
+	VECTOR(uint64_pair_vector, ranges);
+	bool ranges_sorted = true;
+	uint64_t page_mask = 0;
+	if (prog->auxv.at_pagesz)
+		page_mask = prog->auxv.at_pagesz - 1;
 	for (size_t i = 0; i < phnum; i++) {
 		GElf_Phdr phdr;
 		userspace_loaded_module_iterator_phdr(it, i, &phdr);
 		if (phdr.p_type == PT_LOAD) {
-			// Like elf_address_range_from_min_and_max_phdr().
-			start = min(start, phdr.p_vaddr + bias);
-			end = max(end, phdr.p_vaddr + phdr.p_memsz + bias);
+			uint64_t range[2] = {
+				phdr.p_vaddr + bias,
+				phdr.p_vaddr + bias + phdr.p_memsz,
+			};
+			if (page_mask) {
+				range[0] &= ~page_mask;
+				range[1] = (range[1] + page_mask) & ~page_mask;
+			}
+			// Skip empty segments and bogus segments that wrap
+			// around the address space.
+			if (range[0] >= range[1])
+				continue;
+			// Track whether the ranges are in sorted order based on
+			// their start. It's expected, but we don't rely on it.
+			// See drgn_elf_file_address_range().
+			if (!uint64_pair_vector_empty(&ranges)
+			    && (*uint64_pair_vector_last(&ranges))[0] > range[0])
+				ranges_sorted = false;
+			if (!uint64_pair_vector_append(&ranges, &range))
+				return &drgn_enomem;
 		} else if (phdr.p_type == PT_NOTE
 			   && module->build_id_len == 0) {
 			uint64_t note_size = min(phdr.p_filesz, phdr.p_memsz);
@@ -3832,16 +3963,36 @@ identify_module_from_phdrs(struct userspace_loaded_module_iterator *it,
 		drgn_log_debug(prog,
 			       "couldn't find build ID from mapped program headers");
 	}
-	if (start < end) {
-		err = drgn_module_set_address_range(module, start, end);
-		if (err)
-			return err;
-		drgn_log_debug(prog,
-			       "got address range 0x%" PRIx64 "-0x%" PRIx64 " from mapped program headers",
-			       start, end);
-	} else {
+	if (uint64_pair_vector_empty(&ranges)) {
 		drgn_log_debug(prog,
 			       "couldn't find address range from mapped program headers");
+	} else {
+		if (!ranges_sorted)
+			qsort(uint64_pair_vector_begin(&ranges),
+			      uint64_pair_vector_size(&ranges),
+			      sizeof(uint64_t[2]), uint64_pair_compar);
+
+		// Merge overlapping/adjacent ranges
+		uint64_t (*arrs)[2] = uint64_pair_vector_begin(&ranges);
+		size_t prev = 0;
+		for (size_t i = 1; i < uint64_pair_vector_size(&ranges); i++) {
+			if (arrs[i][0] <= arrs[prev][1]) {
+				arrs[prev][1] = max(arrs[prev][1], arrs[i][1]);
+			} else if (prev + 1 == i) {
+				prev++;
+			} else {
+				memcpy(&arrs[++prev], &arrs[i], sizeof(arrs[i]));
+			}
+		}
+		size_t num_ranges = prev + 1;
+		err = drgn_module_set_address_ranges(module, arrs, num_ranges);
+		if (err)
+			return err;
+		for (size_t i = 0; i < num_ranges; i++) {
+			drgn_log_debug(prog,
+				       "got address range 0x%" PRIx64 "-0x%" PRIx64 " from mapped program headers",
+				       arrs[i][0], arrs[i][1]);
+		}
 	}
 	return NULL;
 }
@@ -4479,20 +4630,20 @@ process_add_mapping(struct process_loaded_module_iterator *it,
 		    const char *maps_path, const char *map_files_path,
 		    int map_files_fd, bool *logged_readlink_eperm,
 		    bool *logged_stat_eperm,
-		    struct drgn_map_files_segment_vector *map_files_segments,
+		    struct drgn_map_files_segments *map_files_segments,
 		    struct drgn_mapped_file_segments *segments,
 		    char *line, size_t line_len)
 {
+	struct drgn_error *err;
 	struct drgn_program *prog = it->u.it.prog;
 
-	struct drgn_map_files_segment segment;
-	uint64_t segment_file_offset;
+	uint64_t segment_start, segment_end, segment_file_offset;
 	unsigned int dev_major, dev_minor;
 	uint64_t ino;
 	int map_name_len, path_index;
 	if (sscanf(line,
 		   "%" SCNx64 "-%" SCNx64 "%n %*s %" SCNx64 " %x:%x %" SCNu64 " %n",
-		   &segment.start, &segment.end, &map_name_len,
+		   &segment_start, &segment_end, &map_name_len,
 		   &segment_file_offset, &dev_major, &dev_minor, &ino,
 		   &path_index) != 6) {
 		return drgn_error_format(DRGN_ERROR_BAD_DATA, "couldn't parse %s",
@@ -4502,8 +4653,10 @@ process_add_mapping(struct process_loaded_module_iterator *it,
 	if (ino == 0)
 		return NULL;
 
-	if (!drgn_map_files_segment_vector_append(map_files_segments, &segment))
-		return &drgn_enomem;
+	err = drgn_add_map_files_segment(map_files_segments, segment_start,
+					 segment_end);
+	if (err)
+		return err;
 
 	struct process_mapped_file_key key = {
 		.dev = makedev(dev_major, dev_minor),
@@ -4527,7 +4680,7 @@ process_add_mapping(struct process_loaded_module_iterator *it,
 	if (map_files_fd >= 0) {
 		char map_files_name[34];
 		snprintf(map_files_name, sizeof(map_files_name),
-			 "%" PRIx64 "-%" PRIx64, segment.start, segment.end);
+			 "%" PRIx64 "-%" PRIx64, segment_start, segment_end);
 
 		// The escaped path must be at least as long as the original
 		// path, so use that as the readlink buffer size.
@@ -4636,8 +4789,8 @@ process_add_mapping(struct process_loaded_module_iterator *it,
 		// real_path is owned by the iterator now.
 		real_path = NULL;
 	}
-	return drgn_add_mapped_file_segment(segments, segment.start, segment.end,
-					    segment_file_offset,
+	return drgn_add_mapped_file_segment(segments, segment_start,
+					    segment_end, segment_file_offset,
 					    files_it.entry->file);
 }
 
@@ -4689,17 +4842,15 @@ process_get_mapped_files(struct process_loaded_module_iterator *it)
 	bool logged_readlink_eperm = false, logged_stat_eperm = false;
 	// While we're reading /proc/$pid/maps, we might as well cache the
 	// segments for drgn_module_try_proc_files_for_shared_library().
-	VECTOR(drgn_map_files_segment_vector, map_files_segments);
-	struct drgn_mapped_file_segments segments = DRGN_MAPPED_FILE_SEGMENTS_INIT;
+	DRGN_MAP_FILES_SEGMENTS(map_files_segments);
+	DRGN_MAPPED_FILE_SEGMENTS(segments);
 	for (;;) {
 		errno = 0;
 		ssize_t len;
 		if ((len = getline(&line, &n, maps_file)) == -1) {
 			if (errno) {
-				err = drgn_error_create_os("getline", errno,
-							   maps_path);
-			} else {
-				err = NULL;
+				return drgn_error_create_os("getline", errno,
+							    maps_path);
 			}
 			break;
 		}
@@ -4714,18 +4865,12 @@ process_get_mapped_files(struct process_loaded_module_iterator *it)
 					  &map_files_segments, &segments, line,
 					  len);
 		if (err)
-			break;
+			return err;
 	}
-	if (err) {
-		drgn_mapped_file_segments_abort(&segments);
-	} else {
-		drgn_debug_info_set_map_files_segments(&prog->dbinfo,
-						       &map_files_segments,
-						       segments.sorted);
-		userspace_loaded_module_iterator_set_file_segments(&it->u,
-								   &segments);
-	}
-	return err;
+	drgn_debug_info_set_map_files_segments(&prog->dbinfo,
+					       &map_files_segments);
+	userspace_loaded_module_iterator_set_file_segments(&it->u, &segments);
+	return NULL;
 }
 
 static void
@@ -4850,8 +4995,7 @@ core_get_mapped_files(struct core_loaded_module_iterator *it)
 			return err;
 	}
 
-	struct drgn_mapped_file_segments segments =
-		DRGN_MAPPED_FILE_SEGMENTS_INIT;
+	DRGN_MAPPED_FILE_SEGMENTS(segments);
 	for (uint64_t i = 0; i < count; i++) {
 		struct nt_file_segment64 segment;
 #define visit_nt_file_segment_members(visit_scalar_member, visit_raw_member) do {	\
@@ -4870,7 +5014,7 @@ core_get_mapped_files(struct core_loaded_module_iterator *it)
 		segment.file_offset *= page_size;
 		const char *path = bb.pos;
 		if ((err = binary_buffer_skip_string(&bb)))
-			goto err;
+			return err;
 		drgn_log_debug(prog,
 			       "found 0x%" PRIx64 "-0x%" PRIx64 " 0x%" PRIx64 " %s",
 			       segment.start, segment.end, segment.file_offset,
@@ -4886,29 +5030,22 @@ core_get_mapped_files(struct core_loaded_module_iterator *it)
 			file = *files_it.entry;
 		} else {
 			file = drgn_mapped_file_create(path);
-			if (!file) {
-				err = &drgn_enomem;
-				goto err;
-			}
+			if (!file)
+				return &drgn_enomem;
 			if (core_mapped_files_insert_searched(&it->files, &file,
 							      hp, NULL) < 0) {
 				drgn_mapped_file_destroy(file);
-				err = &drgn_enomem;
-				goto err;
+				return &drgn_enomem;
 			}
 		}
 		err = drgn_add_mapped_file_segment(&segments, segment.start,
 						   segment.end,
 						   segment.file_offset, file);
 		if (err)
-			goto err;
+			return err;
 	}
 	userspace_loaded_module_iterator_set_file_segments(&it->u, &segments);
 	return NULL;
-
-err:
-	drgn_mapped_file_segments_abort(&segments);
-	return err;
 }
 
 static void
@@ -5539,7 +5676,7 @@ drgn_load_module_debug_info(struct drgn_module **modules, size_t *num_modulesp)
 		if (drgn_module_wants_file(modules[i])) {
 			modules[num_wanted_modules++] = modules[i];
 		} else if (modules[i]->loaded_file_status == DRGN_MODULE_FILE_DONT_WANT
-			   || modules[i]->loaded_file_status == DRGN_MODULE_FILE_DONT_WANT) {
+			   || modules[i]->debug_file_status == DRGN_MODULE_FILE_DONT_WANT) {
 			drgn_log_debug(prog,
 				       "debugging symbols not wanted for %s",
 				       modules[i]->name);
@@ -5722,11 +5859,19 @@ drgn_module_create_split_dwarf_file(struct drgn_module *module,
 				   ret);
 	if (err)
 		return err;
+
+	if (!drgn_elf_file_has_dwarf(*ret)) {
+		drgn_split_dwarf_elf_file_destroy(*ret);
+		return drgn_error_format(DRGN_ERROR_BAD_DATA,
+					 "%s: debug info not found in split DWARF file",
+					 name);
+	}
+
 	(*ret)->_dwarf = dwarf;
 	int r = drgn_elf_file_dwarf_table_insert(&module->split_dwarf_files,
 						 ret, NULL);
 	if (r < 0) {
-		drgn_elf_file_destroy(*ret);
+		drgn_split_dwarf_elf_file_destroy(*ret);
 		return &drgn_enomem;
 	}
 	assert(r > 0);

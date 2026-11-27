@@ -9,11 +9,11 @@
 
 #include "array.h"
 #include "error.h"
-#include "linux_kernel.h"
 #include "log.h"
 #include "platform.h" // IWYU pragma: associated
 #include "program.h"
 #include "register_state.h"
+#include "symbol.h"
 #include "util.h"
 
 /*
@@ -102,9 +102,9 @@ get_initial_registers_from_struct_aarch64(struct drgn_program *prog,
 
 
 static struct drgn_error *
-get_stackframe_offset(struct drgn_program *prog, uint64_t *ret)
+cache_pt_regs_layout(struct drgn_program *prog)
 {
-	if (!prog->aarch64_stackframe_offset_cached) {
+	if (!prog->aarch64_pt_regs_size) {
 		struct drgn_error *err;
 		struct drgn_qualified_type pt_regs_type;
 
@@ -119,13 +119,115 @@ get_stackframe_offset(struct drgn_program *prog, uint64_t *ret)
 		if (err)
 			return err;
 
-		prog->aarch64_stackframe_offset_cached = bit_offset / 8;
+		struct drgn_qualified_type stackframe_type;
+		err = drgn_member_type(stackframe_member, &stackframe_type, NULL);
+		if (err)
+			return err;
+
+		struct drgn_type *type = drgn_underlying_type(stackframe_type.type);
+		const char *tag = drgn_type_has_tag(type) ? drgn_type_tag(type) : NULL;
+		prog->aarch64_pt_regs_have_frame_meta =
+			tag && strcmp(tag, "frame_record_meta") == 0;
+		prog->aarch64_pt_regs_size = drgn_type_size(pt_regs_type.type);
+		prog->aarch64_pt_regs_stackframe_offset = bit_offset / 8;
 	}
 
-	*ret = prog->aarch64_stackframe_offset_cached;
 	return NULL;
 }
 
+static struct drgn_error *
+is_legacy_exception_entry(struct drgn_program *prog,
+			  struct drgn_register_state *regs, bool *ret)
+{
+	struct drgn_error *err;
+	struct optional_uint64 pc = drgn_register_state_get_pc(regs);
+
+	*ret = false;
+	if (!pc.has_value || regs->interrupted)
+		return NULL;
+
+	if (!prog->aarch64_entry_text_cached) {
+		static const char * const names[] = {
+			"__entry_text_start", "__entry_text_end",
+		};
+		uint64_t addresses[2];
+		for (size_t i = 0; i < array_size(names); i++) {
+			_cleanup_symbol_ struct drgn_symbol *sym = NULL;
+			err = drgn_program_find_symbol_by_name(prog, names[i], &sym);
+			if (err) {
+				if (drgn_error_catch(&err, DRGN_ERROR_LOOKUP)) {
+					// Cache missing boundaries as an empty range.
+					prog->aarch64_entry_text_cached = true;
+					return NULL;
+				}
+				return err;
+			}
+			addresses[i] = sym->address;
+		}
+		prog->aarch64_entry_text_start = addresses[0];
+		prog->aarch64_entry_text_end = addresses[1];
+		prog->aarch64_entry_text_cached = true;
+	}
+
+	// This includes syscall and return-to-user helpers as well as the
+	// exception handlers. Range membership only identifies a candidate;
+	// validate_legacy_pt_regs() must check the saved register layout.
+	*ret = pc.value - 1 >= prog->aarch64_entry_text_start &&
+	       pc.value - 1 < prog->aarch64_entry_text_end;
+	return NULL;
+}
+
+static bool
+validate_legacy_pt_regs(struct drgn_program *prog, uint64_t pt_regs_addr,
+			uint64_t frame[2], uint64_t pt_regs[34])
+{
+	bool bswap = drgn_platform_bswap(&prog->platform);
+	uint64_t pstate = bswap ? bswap_64(pt_regs[33]) : pt_regs[33];
+
+	// This function is only called if the interrupted PC is within the
+	// kernel's entry text section, which almost exclusively contains the
+	// assembly vector handlers. This condition alone eliminates the vast
+	// majority of potential false positives. However, we still need further
+	// validation to increase our confidence that what we think is a
+	// pt_regs, actually is.
+
+	// Validate the processor mode bits in the saved PSTATE.
+	switch (pstate & 0x1f) {
+	case 0x0: // EL0t
+	case 0x10: // AArch32 user mode
+		// Exception entry from userspace explicitly sets both frame
+		// values to zero. So this pt_regs could only be valid if (and
+		// only if) both are set to zero.
+		return !frame[0] && !frame[1];
+	case 0x4: // EL1t
+	case 0x5: // EL1h
+	case 0x8: // EL2t
+	case 0x9: // EL2h
+		// Exception entry from EL1 will preserve the interrupted FP and
+		// PC. Perform additional validation below.
+		break;
+	default:
+		return false;
+	}
+
+	// Exception entry saves the interrupted X29 (FP) register into both x29
+	// and the synthetic frame record, so they should be equal.  This, on
+	// its own, is a pretty weak condition, because pointers within the
+	// stack are quite common.
+	if (pt_regs[29] != frame[0])
+		return false;
+
+	// It is tempting to assert that the PC from the pt_regs should match
+	// the interrupted PC register in the synthetic frame record (i.e.
+	// frame[1]). After all, exception entry sets this as well. However,
+	// during synchronous fault handling, the kernel may adjust the PC in
+	// the pt_regs, so we can't rely on it.
+
+	// EL1 entry saves the SP from before allocating pt_regs. This checks
+	// the allocation's layout without having to find the task or stack.
+	uint64_t sp = bswap ? bswap_64(pt_regs[31]) : pt_regs[31];
+	return sp == pt_regs_addr + prog->aarch64_pt_regs_size;
+}
 
 static struct drgn_error *
 fallback_unwind_try_pt_regs(struct drgn_program *prog, uint64_t fp,
@@ -135,61 +237,65 @@ fallback_unwind_try_pt_regs(struct drgn_program *prog, uint64_t fp,
 			    bool *found_ret)
 {
 	struct drgn_error *err;
-	uint64_t stackframe_offset;
 	const char *method;
+	*found_ret = false;
 
-	err = get_stackframe_offset(prog, &stackframe_offset);
+	err = cache_pt_regs_layout(prog);
 	if (err)
 		return err;
 
-	uint64_t pt_regs_addr = fp - stackframe_offset;
-
-	if (!frame[0] && !frame[1]) {
+	uint64_t pt_regs_addr = fp - prog->aarch64_pt_regs_stackframe_offset;
+	if (prog->aarch64_pt_regs_have_frame_meta) {
 		// Since c2c6b27b5aa14 ("arm64: stacktrace: unwind exception
 		// boundaries") - v6.13, a frame record with fp and lr both zero
 		// indicates that we can read the next word on the stack for
 		// "metadata" which tells us whether a pt_regs is pushed to the
 		// stack.
+		// When we detect that the pt_regs has the metadata word, we can
+		// skip the heuristics below. A non-zero fp or lr means that
+		// this must be a regular frame, so we should continue with the
+		// standard FP unwind.
+		if (frame[0] || frame[1])
+			return NULL;
+
 		uint64_t frame_meta_type;
 		err = drgn_program_read_u64(prog, fp + 16, false, &frame_meta_type);
 		if (err)
 			return err;
 
-		// FRAME_META_TYPE_PT_REGS == 2 indicates a pt_regs
-		if (frame_meta_type != 2) {
-			*found_ret = false;
+		// FRAME_META_TYPE_PT_REGS == 2 indicates a pt_regs.
+		if (frame_meta_type != 2)
 			return NULL;
-		}
 		method = "frame metadata";
 	} else {
-		// Before this, it's still possible that this stack frame is
-		// embedded within a pt_regs. However, there's no reliable way
-		// to detect it. We can guess what that pt_regs pointer would
-		// be, and check whether any CPU has a __irq_regs value matching
-		// it. If so, we're guaranteed to be in the pt_regs for an IRQ.
-		// If not, it's still possible that this is a pt_regs, but the
-		// __irq_regs accounting has not yet happened (or has been
-		// cleaned up already). So this heuristic shouldn't have any
-		// false positives, but could have some false negatives.
-		bool is_irq_regs;
-		err = drgn_program_is_irq_regs(prog, pt_regs_addr, &is_irq_regs);
+		// Compatibility heuristic for kernels before frame_record_meta.
+		// If the return PC is in the entry text, then it's very likely
+		// that there is a pt_regs dumped to the stack. However, we'll
+		// need to validate the pt_regs prior to blindly accepting it.
+		bool is_entry;
+		err = is_legacy_exception_entry(prog, regs, &is_entry);
 		if (err)
 			return err;
-
-		if (!is_irq_regs) {
-			*found_ret = false;
+		if (!is_entry)
 			return NULL;
-		}
-		method = "__irq_regs";
+		method = "legacy exception entry range";
 	}
 
-	// Now that we're reasonably confident that there's a pt_regs here, read
-	// it and use it.
-	char pt_regs[272];
+	uint64_t pt_regs[34];
 	err = drgn_program_read_memory(prog, &pt_regs, pt_regs_addr,
 				       sizeof(pt_regs), false);
 	if (err)
 		return err;
+
+	// If we don't have frame metadata, do some checks to make sure this
+	// looks like a valid pt_regs. It's possible that an entry function was
+	// interrupted -- or that we're unwinding a helper function in the entry
+	// text section.
+	if (!prog->aarch64_pt_regs_have_frame_meta &&
+	    !validate_legacy_pt_regs(prog, pt_regs_addr, frame, pt_regs))
+		return NULL;
+
+	// Now that we're reasonably confident in the pt_regs, use it.
 	err = get_initial_registers_from_struct_aarch64(prog, &pt_regs,
 							sizeof(pt_regs), regs_ret);
 	if (err)
@@ -408,7 +514,6 @@ apply_elf_reloc_aarch64(const struct drgn_relocating_section *relocating,
 }
 
 struct pgtable_iterator_aarch64 {
-	struct pgtable_iterator it;
 	uint64_t va_bits;
 	// Inclusive range of valid virtual addresses.
 	uint64_t va_range_min, va_range_max;
@@ -423,8 +528,8 @@ struct pgtable_iterator_aarch64 {
 };
 
 static struct drgn_error *
-linux_kernel_pgtable_iterator_create_aarch64(struct drgn_program *prog,
-					     struct pgtable_iterator **ret)
+linux_kernel_pgtable_iterator_arch_create_aarch64(struct drgn_program *prog,
+						  void **ret)
 {
 	const uint64_t page_shift = prog->vmcoreinfo.page_shift;
 	if (page_shift != 12 && page_shift != 14 && page_shift != 16) {
@@ -474,16 +579,16 @@ linux_kernel_pgtable_iterator_create_aarch64(struct drgn_program *prog,
 					 "VMCOREINFO does not contain valid TCR_EL1_T1SZ or VA_BITS");
 	}
 
-	struct pgtable_iterator_aarch64 *it = malloc(sizeof(*it));
-	if (!it)
+	struct pgtable_iterator_aarch64 *it_arch = malloc(sizeof(*it_arch));
+	if (!it_arch)
 		return &drgn_enomem;
 
-	it->va_bits = va_bits;
-	it->levels = ((va_bits - page_shift + pgtable_shift - 1) /
-		      pgtable_shift);
-	assert(it->levels <= array_size(it->table));
-	it->entries_per_level = 1 << pgtable_shift;
-	it->last_level_num_entries =
+	it_arch->va_bits = va_bits;
+	it_arch->levels = ((va_bits - page_shift + pgtable_shift - 1) /
+			   pgtable_shift);
+	assert(it_arch->levels <= array_size(it_arch->table));
+	it_arch->entries_per_level = 1 << pgtable_shift;
+	it_arch->last_level_num_entries =
 		1 << ((va_bits - page_shift - 1) % pgtable_shift + 1);
 
 	// Descriptor bits [47:PAGE_SHIFT] contain physical address bits
@@ -508,51 +613,43 @@ linux_kernel_pgtable_iterator_create_aarch64(struct drgn_program *prog,
 	// pages, the kernel requires that it is equal to the physical address
 	// size; see Linux kernel commit 352b0395b505 ("arm64: Enable 52-bit
 	// virtual addressing for 4k and 16k granule configs") (in v6.9).
-	it->pa_low_mask = (UINT64_C(0x0000ffffffffffff)
-			   & ~(prog->vmcoreinfo.page_size - 1));
+	it_arch->pa_low_mask = (UINT64_C(0x0000ffffffffffff)
+				& ~(prog->vmcoreinfo.page_size - 1));
 	if (page_shift == 16) {
-		it->pa_high_mask = 0xf000;
-		it->pa_high_shift = 36;
+		it_arch->pa_high_mask = 0xf000;
+		it_arch->pa_high_shift = 36;
 	} else if (va_bits == 52) {
-		it->pa_low_mask |= UINT64_C(0x0003000000000000);
-		it->pa_high_mask = 0x300;
-		it->pa_high_shift = 42;
+		it_arch->pa_low_mask |= UINT64_C(0x0003000000000000);
+		it_arch->pa_high_mask = 0x300;
+		it_arch->pa_high_shift = 42;
 	} else {
-		it->pa_high_mask = 0x0;
-		it->pa_high_shift = 0;
+		it_arch->pa_high_mask = 0x0;
+		it_arch->pa_high_shift = 0;
 	}
 
-	*ret = &it->it;
+	*ret = it_arch;
 	return NULL;
 }
 
-static void linux_kernel_pgtable_iterator_destroy_aarch64(struct pgtable_iterator *_it)
-{
-	struct pgtable_iterator_aarch64 *it =
-		container_of(_it, struct pgtable_iterator_aarch64, it);
-	free(it);
-}
-
 static void linux_kernel_pgtable_iterator_init_aarch64(struct drgn_program *prog,
-						       struct pgtable_iterator *_it)
+						       struct pgtable_iterator *it)
 {
-	struct pgtable_iterator_aarch64 *it =
-		container_of(_it, struct pgtable_iterator_aarch64, it);
-	if (it->it.pgtable == prog->vmcoreinfo.swapper_pg_dir) {
-		it->va_range_min = UINT64_MAX << it->va_bits;
-		it->va_range_max = UINT64_MAX;
+	struct pgtable_iterator_aarch64 *it_arch = it->arch;
+	if (it->pgtable == prog->vmcoreinfo.swapper_pg_dir) {
+		it_arch->va_range_min = UINT64_MAX << it_arch->va_bits;
+		it_arch->va_range_max = UINT64_MAX;
 	} else {
-		it->va_range_min = 0;
-		it->va_range_max = (UINT64_C(1) << it->va_bits) - 1;
+		it_arch->va_range_min = 0;
+		it_arch->va_range_max = (UINT64_C(1) << it_arch->va_bits) - 1;
 	}
 
-	it->cached_virt_addr = 0;
-	memset(it->table, 0, sizeof(it->table));
+	it_arch->cached_virt_addr = 0;
+	memset(it_arch->table, 0, sizeof(it_arch->table));
 }
 
 static struct drgn_error *
 linux_kernel_pgtable_iterator_next_aarch64(struct drgn_program *prog,
-					   struct pgtable_iterator *_it,
+					   struct pgtable_iterator *it,
 					   uint64_t *virt_addr_ret,
 					   uint64_t *phys_addr_ret)
 {
@@ -560,19 +657,19 @@ linux_kernel_pgtable_iterator_next_aarch64(struct drgn_program *prog,
 	const uint64_t page_shift = prog->vmcoreinfo.page_shift;
 	const uint64_t pgtable_shift = page_shift - 3;
 	const bool bswap = drgn_platform_bswap(&prog->platform);
-	struct pgtable_iterator_aarch64 *it =
-		container_of(_it, struct pgtable_iterator_aarch64, it);
-	const uint64_t virt_addr = it->it.virt_addr;
+	struct pgtable_iterator_aarch64 *it_arch = it->arch;
+	const uint64_t virt_addr = it->virt_addr;
 
-	if (virt_addr < it->va_range_min || virt_addr > it->va_range_max) {
-		*virt_addr_ret = it->va_range_min;
+	if (virt_addr < it_arch->va_range_min
+	    || virt_addr > it_arch->va_range_max) {
+		*virt_addr_ret = it_arch->va_range_min;
 		*phys_addr_ret = UINT64_MAX;
-		it->it.virt_addr = it->va_range_max + 1;
+		it->virt_addr = it_arch->va_range_max + 1;
 		return NULL;
 	}
 
-	uint16_t num_entries = it->last_level_num_entries;
-	uint64_t table = it->it.pgtable;
+	uint16_t num_entries = it_arch->last_level_num_entries;
+	uint64_t table = it->pgtable;
 	bool table_physical = false;
 	if (table == prog->vmcoreinfo.swapper_pg_dir
 	    && prog->vmcoreinfo.kimage_voffset) {
@@ -583,14 +680,14 @@ linux_kernel_pgtable_iterator_next_aarch64(struct drgn_program *prog,
 		table -= prog->vmcoreinfo.kimage_voffset;
 		table_physical = true;
 	}
-	for (int level = it->levels;; level--) {
+	for (int level = it_arch->levels;; level--) {
 		uint8_t level_shift = page_shift + pgtable_shift * (level - 1);
 		uint16_t index = (virt_addr >> level_shift) & (num_entries - 1);
-		uint16_t cached_index = (it->cached_virt_addr >> level_shift) &
-					(num_entries - 1);
+		uint16_t cached_index = (it_arch->cached_virt_addr >> level_shift)
+					& (num_entries - 1);
 		if (index != cached_index)
-			memset(it->table, 0, 8 * level);
-		uint64_t *entry_ptr = &it->table[level - 1];
+			memset(it_arch->table, 0, 8 * level);
+		uint64_t *entry_ptr = &it_arch->table[level - 1];
 		if (!*entry_ptr) {
 			err = drgn_program_read_memory(prog, entry_ptr,
 						       table + 8 * index, 8,
@@ -602,9 +699,10 @@ linux_kernel_pgtable_iterator_next_aarch64(struct drgn_program *prog,
 		}
 		uint64_t entry = *entry_ptr;
 
-		num_entries = it->entries_per_level;
-		table = ((entry & it->pa_low_mask) |
-			 (entry & it->pa_high_mask) << it->pa_high_shift);
+		num_entries = it_arch->entries_per_level;
+		table = ((entry & it_arch->pa_low_mask) |
+			 (entry & it_arch->pa_high_mask)
+			 << it_arch->pa_high_shift);
 
 		// Descriptor bits [1:0] identify the descriptor type:
 		//
@@ -620,8 +718,8 @@ linux_kernel_pgtable_iterator_next_aarch64(struct drgn_program *prog,
 				*phys_addr_ret = table & ~mask;
 			else
 				*phys_addr_ret = UINT64_MAX;
-			it->cached_virt_addr = virt_addr;
-			it->it.virt_addr = (virt_addr | mask) + 1;
+			it_arch->cached_virt_addr = virt_addr;
+			it->virt_addr = (virt_addr | mask) + 1;
 			return NULL;
 		}
 		table_physical = true;
@@ -651,7 +749,7 @@ linux_kernel_section_size_bits_fallback_aarch64(struct drgn_program *prog)
 static uint64_t untagged_addr_aarch64(uint64_t addr)
 {
 	/* Apply TBI by sign extending bit 55 into bits 56-63. */
-	return (((int64_t)addr) << 8) >> 8;
+	return (int64_t)(addr << 8) >> 8;
 }
 
 const struct drgn_architecture_info arch_info_aarch64 = {
@@ -670,10 +768,9 @@ const struct drgn_architecture_info arch_info_aarch64 = {
 	.linux_kernel_get_initial_registers =
 		linux_kernel_get_initial_registers_aarch64,
 	.apply_elf_reloc = apply_elf_reloc_aarch64,
-	.linux_kernel_pgtable_iterator_create =
-		linux_kernel_pgtable_iterator_create_aarch64,
-	.linux_kernel_pgtable_iterator_destroy =
-		linux_kernel_pgtable_iterator_destroy_aarch64,
+	.linux_kernel_pgtable_iterator_arch_create =
+		linux_kernel_pgtable_iterator_arch_create_aarch64,
+	.linux_kernel_pgtable_iterator_arch_destroy = free,
 	.linux_kernel_pgtable_iterator_init =
 		linux_kernel_pgtable_iterator_init_aarch64,
 	.linux_kernel_pgtable_iterator_next =
